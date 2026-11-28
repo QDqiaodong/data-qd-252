@@ -1,4 +1,5 @@
 import hashlib
+import shutil
 import sqlite3
 import unittest
 from pathlib import Path
@@ -449,3 +450,342 @@ class StreamRetirementTest(unittest.TestCase):
         destination = self.dir / "succ.bin"
         self.assertEqual(reopened.export_file("succ", destination), 3)
         self.assertEqual(destination.read_bytes(), b"ab+")
+
+
+class RedundancyTest(unittest.TestCase):
+    """Volume mapping, redundant sealing, degraded reads and repair."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.path = self.dir / "uploads.db"
+        self.volumes = {}
+        for vid in ("v1", "v2", "v3", "v4", "v5"):
+            directory = self.dir / vid
+            directory.mkdir()
+            self.volumes[vid] = directory
+        self.domains = ["v1", "v2", "v3"]
+        self.parts = [bytes((65 + i,) * 30000) for i in range(3)]  # 90 KiB
+        self.body = b"".join(self.parts)
+
+    def store(self, without=()):
+        mapping = {k: v for k, v in self.volumes.items() if k not in without}
+        return MultipartStore(self.path, volume_dirs=mapping)
+
+    def begin_upload(self, store, upload_id="art", body=None, digest=None):
+        body = self.body if body is None else body
+        digest = sha(body) if digest is None else digest
+        store.begin(upload_id, 3, len(body), digest)
+        for no, chunk in enumerate(self.parts if body is self.body else (body,), 1):
+            if body is self.body:
+                chunk = self.parts[no - 1]
+            store.put_part(upload_id, no, chunk, sha(chunk))
+        return body
+
+    def payload_size(self, vid):
+        entries = list(self.volumes[vid].iterdir())
+        self.assertEqual(len(entries), 1)
+        return entries[0].stat().st_size
+
+    # -- volume mapping validation ---------------------------------------
+    def test_volume_mapping_validation(self):
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs={})
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs={"v1": "missing-dir"})
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs={"": self.volumes["v1"]})
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs=[("v1", self.volumes["v1"])])
+        # One directory cannot impersonate two failure domains.
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs={"a": self.volumes["v1"],
+                                                   "b": self.volumes["v1"]})
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs={"a": self.volumes["v1"],
+                                                   "b": self.volumes["v1"] / ".." / "v1"})
+        many = {f"v{i}": self._extra_dir(i) for i in range(9)}
+        with self.assertRaises(ValueError):
+            MultipartStore(self.path, volume_dirs=many)
+        # A store without volumes keeps the legacy behaviour.
+        legacy = MultipartStore(self.path)
+        self.assertEqual(legacy.volumes, {})
+
+    def _extra_dir(self, i):
+        directory = self.dir / f"extra{i}"
+        directory.mkdir()
+        return directory
+
+    # -- sealing -----------------------------------------------------------
+    def test_seal_redundant_acceptance_and_layout(self):
+        store = self.store()
+        self.begin_upload(store)
+        self.assertEqual(store.seal_redundant("art", self.domains), len(self.body))
+        layout = store.protected_layout("art")
+        self.assertEqual(set(layout), {"v1", "v2", "v3"})
+        for vid in self.domains:
+            self.assertEqual(layout[vid], self.payload_size(vid))
+        # Shards are equal-sized, whole layout stays within the 2x budget.
+        self.assertEqual(len({layout[v] for v in self.domains}), 1)
+        self.assertLessEqual(sum(layout.values()), 2 * len(self.body))
+        # No artifact bytes remain in SQLite.
+        with sqlite3.connect(self.path) as db:
+            self.assertIsNone(db.execute(
+                "SELECT result FROM uploads WHERE id='art'").fetchone()[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM parts").fetchone()[0], 0)
+        status = store.status("art")
+        self.assertEqual((status["state"], status["result_size"], status["received_parts"]),
+                         ("complete", len(self.body), ()))
+
+    def test_wrong_digest_failure_stays_open_across_reopen(self):
+        store = self.store()
+        self.begin_upload(store, "art", digest="00" * 32)
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("art", self.domains)
+        self.assertEqual(str(ctx.exception), "assembled artifact does not match manifest")
+        reopened = self.store()
+        self.assertEqual(reopened.status("art")["received_parts"], (1, 2, 3))
+        self.assertEqual(reopened.status("art")["state"], "open")
+        # Nothing was published on the volumes.
+        for vid in self.domains:
+            self.assertEqual(list(self.volumes[vid].iterdir()), [])
+        with self.assertRaises(UploadError) as ctx:
+            reopened.export_file("art", self.dir / "x.bin")
+        self.assertEqual(str(ctx.exception), "not_published")
+
+    def test_retry_same_domains_returns_original_size_even_offline(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        layout = store.protected_layout("art")
+        self.assertEqual(store.seal_redundant("art", list(reversed(self.domains))), len(self.body))
+        # Take one volume offline and retry with the same three-id set.
+        degraded = self.store(without=("v2",))
+        self.assertEqual(degraded.seal_redundant("art", self.domains), len(self.body))
+        self.assertEqual(degraded.protected_layout("art"), layout)
+
+    def test_protection_conflict_cases(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("art", ["v1", "v2", "v4"])
+        self.assertEqual(str(ctx.exception), "protection_conflict")
+        # A legacy completed upload cannot be claimed by a redundant seal.
+        store.begin("old", 1, 4, sha(b"abcd"))
+        store.put_part("old", 1, b"abcd", sha(b"abcd"))
+        store.complete("old")
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("old", self.domains)
+        self.assertEqual(str(ctx.exception), "protection_conflict")
+
+    def test_seal_redundant_limits_and_validation(self):
+        store = self.store()
+        small = b"x" * 1024
+        self.begin_upload(store, "small", body=small)
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("small", self.domains)
+        self.assertEqual(str(ctx.exception), "stream_limits")
+        self.assertEqual(store.status("small")["state"], "open")
+        big = b"y" * (16 * 1024 * 1024 + 1)
+        store.begin("big", 1, len(big), sha(big))
+        store.put_part("big", 1, big, sha(big))
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("big", self.domains)
+        self.assertEqual(str(ctx.exception), "stream_limits")
+        # Reused parts are not allowed on this entry point.
+        self.begin_upload(store, "src")
+        store.seal_redundant("src", self.domains)
+        store.begin("mix", 1, 8, sha(self.body[:8]))
+        store.reuse_parts("mix", [(1, "src", 0, 8, sha(self.body[:8]))])
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("mix", self.domains)
+        self.assertEqual(str(ctx.exception), "stream_reuse_unsupported")
+        for bad in (["v1", "v2"], ["v1", "v2", "v2"], "v1v2v3", [1, 2, 3], None):
+            with self.assertRaises(ValueError):
+                store.seal_redundant("src", bad)
+        with self.assertRaises(ValueError):
+            store.seal_redundant("", self.domains)
+        # Unconfigured domains on first seal.
+        with self.assertRaises(UploadError) as ctx:
+            store.seal_redundant("small", ["v1", "v2", "v9"])
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+
+    # -- degraded reads ----------------------------------------------------
+    def test_degraded_read_export_and_legacy_views(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        target = self.dir / "deploy.bin"
+        target.write_bytes(b"previous")
+        for victim in self.domains:
+            degraded = self.store(without=(victim,))
+            self.assertEqual(degraded.complete("art"), self.body)
+            self.assertEqual(degraded.seal("art"), len(self.body))
+            self.assertEqual(degraded.export_file("art", target), len(self.body))
+            self.assertEqual(sha(target.read_bytes()), sha(self.body))
+            self.assertEqual(degraded.status("art")["result_size"], len(self.body))
+        # Two volumes offline cannot be served.
+        broken = self.store(without=("v1", "v2"))
+        with self.assertRaises(UploadError) as ctx:
+            broken.complete("art")
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+        with self.assertRaises(UploadError) as ctx:
+            broken.export_file("art", self.dir / "x.bin")
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+        # Reopening without volumes preserves ownership and state.
+        bare = MultipartStore(self.path)
+        self.assertEqual(bare.status("art")["state"], "complete")
+        with self.assertRaises(UploadError) as ctx:
+            bare.export_file("art", self.dir / "y.bin")
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+
+    def test_protected_layout_offline_sizes_and_not_protected(self):
+        store = self.store()
+        with self.assertRaises(UploadError) as ctx:
+            store.protected_layout("missing")
+        self.assertEqual(str(ctx.exception), "not_protected")
+        self.begin_upload(store, "open")
+        with self.assertRaises(UploadError) as ctx:
+            store.protected_layout("open")
+        self.assertEqual(str(ctx.exception), "not_protected")
+        store.seal_redundant("open", self.domains)
+        layout = store.protected_layout("open")
+        degraded = self.store(without=("v3",))
+        self.assertEqual(degraded.protected_layout("open"), layout)
+
+    def test_odd_sized_artifact_survives_every_single_loss_and_repair(self):
+        odd = bytes((i * 13 + 5) & 0xFF for i in range(70001))
+        thirds = [odd[:23334], odd[23334:46667], odd[46667:]]
+        store = self.store()
+        store.begin("odd", 3, len(odd), sha(odd))
+        for no in (3, 1, 2):
+            store.put_part("odd", no, thirds[no - 1], sha(thirds[no - 1]))
+        self.assertEqual(store.seal_redundant("odd", self.domains), len(odd))
+        for victim in self.domains:
+            one = self.store(without=(victim,))
+            self.assertEqual(one.complete("odd"), odd)
+        shutil.move(str(self.volumes["v2"]), str(self.dir / "m-odd"))
+        degraded = self.store(without=("v2",))
+        self.assertEqual(degraded.repair_redundancy("odd", ["v4"]), {"v2": "v4"})
+        for victim in ("v1", "v3", "v4"):
+            one = self.store(without=("v2", victim))
+            self.assertEqual(one.complete("odd"), odd)
+
+    def test_corrupt_shard_is_detected_and_repaired(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        payload = next(self.volumes["v1"].iterdir())
+        payload.write_bytes(payload.read_bytes()[:-1] + b"X")
+        degraded = self.store()
+        # The corrupt domain counts as offline; reads still verify.
+        self.assertEqual(degraded.complete("art"), self.body)
+        mapping = degraded.repair_redundancy("art", ["v4"])
+        self.assertEqual(mapping, {"v1": "v4"})
+        self.assertEqual(set(degraded.protected_layout("art")), {"v2", "v3", "v4"})
+
+    # -- reuse from a protected source ------------------------------------
+    def test_reuse_from_degraded_protected_source(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        degraded = self.store(without=("v2",))
+        start, stop = 20000, 70000  # crosses the original part boundaries
+        reused = self.body[start:stop]
+        degraded.begin("target", 2, len(reused) + 4, sha(reused + b"tail"))
+        self.assertEqual(degraded.reuse_parts(
+            "target", [(1, "art", start, stop, sha(reused))]), 1)
+        degraded.put_part("target", 2, b"tail", sha(b"tail"))
+        self.assertEqual(degraded.complete("target"), reused + b"tail")
+        with self.assertRaises(UploadError) as ctx:
+            degraded.retire_superseded("art", "target")
+        self.assertEqual(str(ctx.exception), "protected_source")
+
+    # -- repair ------------------------------------------------------------
+    def test_repair_healthy_returns_empty_and_keeps_layout(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        layout = store.protected_layout("art")
+        self.assertEqual(store.repair_redundancy("art", ["v4"]), {})
+        self.assertEqual(store.protected_layout("art"), layout)
+
+    def test_repair_no_spare_and_persistence(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        layout = store.protected_layout("art")
+        shutil.move(str(self.volumes["v2"]), str(self.dir / "moved-v2"))
+        degraded = self.store(without=("v2",))
+        with self.assertRaises(UploadError) as ctx:
+            degraded.repair_redundancy("art", [])
+        self.assertEqual(str(ctx.exception), "redundancy_no_spare")
+        # Configured spares that already belong to the layout do not count.
+        with self.assertRaises(UploadError) as ctx:
+            degraded.repair_redundancy("art", ["v1"])
+        self.assertEqual(str(ctx.exception), "redundancy_no_spare")
+        reopened = self.store(without=("v2",))
+        self.assertEqual(reopened.protected_layout("art"), layout)
+        self.assertEqual(reopened.complete("art"), self.body)
+        # Now repair with the spare; reopen and prove the new layout tolerates
+        # any single further volume loss.
+        self.assertEqual(degraded.repair_redundancy("art", ["v4"]), {"v2": "v4"})
+        fixed = self.store(without=("v2",))
+        self.assertEqual(set(fixed.protected_layout("art")), {"v1", "v3", "v4"})
+        for victim in ("v1", "v3", "v4"):
+            one = self.store(without=("v2", victim))
+            self.assertEqual(one.complete("art"), self.body)
+
+    def test_repair_validation_and_double_failure(self):
+        store = self.store()
+        with self.assertRaises(UploadError) as ctx:
+            store.repair_redundancy("missing", [])
+        self.assertEqual(str(ctx.exception), "not_protected")
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        with self.assertRaises(ValueError):
+            store.repair_redundancy("art", ["v9"])
+        with self.assertRaises(ValueError):
+            store.repair_redundancy("art", ["v4", "v4"])
+        with self.assertRaises(ValueError):
+            store.repair_redundancy("art", [f"v{i}" for i in range(1, 7)])
+        shutil.move(str(self.volumes["v1"]), str(self.dir / "m1"))
+        shutil.move(str(self.volumes["v2"]), str(self.dir / "m2"))
+        broken = self.store(without=("v1", "v2"))
+        with self.assertRaises(UploadError) as ctx:
+            broken.repair_redundancy("art", ["v4"])
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+        # Original layout remains in place after the failed repair.
+        self.assertEqual(set(broken.protected_layout("art")), {"v1", "v2", "v3"})
+
+    def test_repair_digest_failure_reports_unavailable(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        shutil.move(str(self.volumes["v1"]), str(self.dir / "m1"))
+        with sqlite3.connect(self.path) as db:
+            # Tamper with the recorded parity digest so the rebuilt bytes fail
+            # the manifest verification path.
+            db.execute("UPDATE protected_shards SET digest=? WHERE upload_id='art' AND role='parity'",
+                       ("00" * 32,))
+        degraded = self.store(without=("v1",))
+        with self.assertRaises(UploadError) as ctx:
+            degraded.repair_redundancy("art", ["v4"])
+        self.assertEqual(str(ctx.exception), "redundancy_unavailable")
+        self.assertEqual(set(degraded.protected_layout("art")), {"v1", "v2", "v3"})
+
+    def test_repair_write_failure_preserves_layout(self):
+        store = self.store()
+        self.begin_upload(store)
+        store.seal_redundant("art", self.domains)
+        shutil.move(str(self.volumes["v2"]), str(self.dir / "m2"))
+        # Occupy the spare's payload target with a directory: os.replace must
+        # fail with an OSError without depending on file permissions.
+        target = Path(store._payload_path("art", "v4"))
+        target.mkdir()
+        with self.assertRaises(OSError):
+            self.store(without=("v2",)).repair_redundancy("art", ["v4"])
+        layout = self.store(without=("v2",)).protected_layout("art")
+        self.assertEqual(set(layout), {"v1", "v2", "v3"})
+        self.assertEqual(self.store(without=("v2",)).complete("art"), self.body)

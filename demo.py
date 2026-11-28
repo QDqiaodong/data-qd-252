@@ -1,4 +1,5 @@
 import hashlib
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from multipart import MultipartStore, UploadError
@@ -42,5 +43,37 @@ def main():
         target = Path(tmp) / "deploy.bin"
         copied = MultipartStore(path).export_file("build", target)
         print(f"流式封存 {size} 字节并原子交付 {copied} 字节 -> {target.read_bytes()!r}")
+
+        # 冗余封存：XOR 三分片落在三个故障域，单卷离线仍可校验交付。
+        volumes = {f"v{i}": Path(tmp) / f"v{i}" for i in range(1, 5)}
+        for directory in volumes.values():
+            directory.mkdir()
+        artifact = bytes((i * 37) & 0xFF for i in range(70000))  # 落在 64KiB–16MiB 窗口
+        pieces = (artifact[:23334], artifact[23334:46667], artifact[46667:])
+        redundant = MultipartStore(path, volume_dirs=volumes)
+        redundant.begin("protected", 3, len(artifact), hashlib.sha256(artifact).hexdigest())
+        for no in (3, 1, 2):
+            redundant.put_part("protected", no, pieces[no - 1],
+                               hashlib.sha256(pieces[no - 1]).hexdigest())
+        size = redundant.seal_redundant("protected", ["v1", "v2", "v3"])
+        print(f"冗余封存 {size} 字节，布局：{redundant.protected_layout('protected')}")
+        assert redundant.repair_redundancy("protected", ["v4"]) == {}
+
+        # 卸载 v2 后用精简映射重开：部署仍交付原字节；无备用卷时修复明确失败。
+        shutil.move(str(volumes["v2"]), str(Path(tmp) / "v2-offline"))
+        degraded = MultipartStore(path, volume_dirs={
+            "v1": volumes["v1"], "v3": volumes["v3"], "v4": volumes["v4"]})
+        delivered = Path(tmp) / "protected.bin"
+        degraded.export_file("protected", delivered)
+        assert delivered.read_bytes() == artifact
+        try:
+            degraded.repair_redundancy("protected", [])
+        except UploadError as e:
+            print(f"降级且无备用卷 -> {e}，原布局保持可读")
+        mapping = degraded.repair_redundancy("protected", ["v4"])
+        print(f"备用卷修复完成：{mapping}；重开后 v2 可永久离线")
+        fixed = MultipartStore(path, volume_dirs={
+            "v1": volumes["v1"], "v3": volumes["v3"], "v4": volumes["v4"]})
+        assert fixed.complete("protected") == artifact
 
 if __name__ == "__main__": main()

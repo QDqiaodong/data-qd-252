@@ -48,6 +48,48 @@ copied = store.export_file("build", "/srv/deploy/artifact.bin")  # 校验后原�
 assert size == copied == len(body)
 ```
 
-面向小型本地制品接收，分段与结果以 BLOB 放入单库；无网络 API、并发上传租约、过期清理或大对象流式写入。Python 3.9+，仅标准库。样例自制并写入临时数据库。
+面向小型本地制品接收，分段与结果以 BLOB 放入单库；无网络 API、并发上传租约、过期清理或大对象流式写入。Python 3.11+，仅标准库。样例自制并写入临时数据库。
+
+## 卷映射与冗余封存
+
+`MultipartStore(path, *, volume_dirs=None)` 接受可选的卷映射：键是非空字符串卷 ID，值是已存在的本地专用目录，至多 8 个；每个目录代表一个独立故障域，同一目录（含相对路径别名）不能冒充多个域，否则报 `ValueError`。省略映射的库沿用全部旧行为。运维卸载卷后，用去掉对应 ID 的映射重开库即可：制品归属与状态仍在 SQLite，未挂载的卷一律视为不可用；单进程串行操作，不监听挂载变化。
+
+`seal_redundant(upload_id, domains) -> int` 把只用 `begin`/`put_part` 送达的开放上传封存为卷上的保护件。`domains` 是 3 个互异卷 ID（无效参数报 `ValueError`），首次封存时三卷都须已配置。制品按 XOR 编码切成两个等长数据片和一个校验片（每卷一个载荷文件，任取两卷即可重建并按清单校验整件），整件大小窗口为 64 KiB–16 MiB，超限报 `stream_limits`；编号连续齐全、拼接长度与 SHA-256 均符合 manifest 才完成并返回字节数。分段数量/大小、缺段、整件校验、未知与已退役 ID 沿用普通 `seal` 约定；开放且含复用分段报 `stream_reuse_unsupported`。校验或写入失败后重开，上传仍开放、已收分段仍可用，卷上不留半成品。
+
+封存后制品数据只存在卷目录内，独立的分片校验和与布局元数据留在原 SQLite；当前布局总载荷至多为原始大小的 1.5 倍（含编码填充，始终不超过两倍）。重开后 `status` 仍为 `complete`、`result_size` 正确、`received_parts` 为空；`complete` 返回原字节，`seal` 可查询完成大小，`export_file` 先重建并校验再原子交付。任何一个在用卷离线，仍能从其余卷取得经验证的字节；无法取得经验证内容时报 `redundancy_unavailable`，并保留已有部署文件。
+
+`protected_layout(upload_id) -> dict[str, int]` 返回当前布局中各在用卷的载荷文件字节数；卷暂时离线时仍返回它在布局中的字节数，已替换的旧卷不再出现。缺少保护件报 `not_protected`。对已保护件用相同三卷集合重试 `seal_redundant` 返回原大小且不改变布局（即使其中一卷离线）；对旧式完成件或用不同三卷集合重试报 `protection_conflict`。保护件也可作为 `reuse_parts` 的来源，新登记与目标 `complete` 都能从降级但可读的来源取得正确区间；其物理回收留给后续工作，`retire_superseded` 以保护件为底稿时报 `protected_source`。
+
+`repair_redundancy(upload_id, spares) -> dict[str, str]` 供运维修复：`spares` 是至多 5 个互异且已配置的候选备用卷 ID，可为空。全部在用卷健康且核验成功时返回 `{}` 并保持布局；恰有一个在用卷离线（或载荷损坏）时，从其余卷读出经验证的内容，选一个尚未承载该件的在线备用卷重建缺失分片，返回 `{离线卷ID: 替代卷ID}`，原卷可继续离线，重开后新布局生效并仍能再承受一次单卷离线。能恢复内容但没有可用备用卷报 `redundancy_no_spare`；两个及以上在用卷离线或恢复内容不符合清单报 `redundancy_unavailable`。修复失败保留原布局与可读性，且不改变制品 ID、清单、已确认复用关系或部署文件。
+
+```python
+import hashlib
+import shutil
+from multipart import MultipartStore, UploadError
+
+sha = lambda data: hashlib.sha256(data).hexdigest()
+vols = {f"v{i}": f"/srv/volumes/v{i}" for i in range(1, 4)}      # 三个故障域
+store = MultipartStore("builds.sqlite", volume_dirs=vols)
+body = b"..."  # 64 KiB–16 MiB
+store.begin("build", 3, len(body), sha(body))
+for no in (3, 1, 2):                                              # 分段可乱序到达
+    store.put_part("build", no, part(no), sha(part(no)))
+size = store.seal_redundant("build", ["v1", "v2", "v3"])         # 三卷各一个 XOR 分片
+store.protected_layout("build")                                  # {'v1': .., 'v2': .., 'v3': ..}
+
+# 运维卸载 v2 后，用去掉该 ID 的映射重开，部署仍交付原字节。
+degraded = MultipartStore("builds.sqlite",
+                          volume_dirs={"v1": vols["v1"], "v3": vols["v3"]})
+degraded.export_file("build", "/srv/deploy/artifact.bin")        # 重建并按清单校验
+
+# 没有备用卷时明确失败，原布局与可读性保留。
+try:
+    degraded.repair_redundancy("build", [])
+except UploadError as exc:
+    assert str(exc) == "redundancy_no_spare"
+
+# 接入备用卷 v4 完成修复；重开后 v2 可永久缺席，新布局仍容忍单卷离线。
+print(degraded.repair_redundancy("build", ["v4"]))               # {'v2': 'v4'}
+```
 
 运行：python3 -m unittest discover -s tests -v；python3 demo.py。
