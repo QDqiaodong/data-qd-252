@@ -33,4 +33,14 @@ def main():
         retained = store.retire_superseded("base", "next")
         print(f"替代完成后退役底稿，仅为未完成上传保留 {retained} 字节")
 
+        # 流式封存与原子交付：逐段写入库内 zeroblob，不拼整件。
+        built = b"leftright"
+        store.begin("build", 2, len(built), hashlib.sha256(built).hexdigest())
+        store.put_part("build", 2, b"right", hashlib.sha256(b"right").hexdigest())
+        store.put_part("build", 1, b"left", hashlib.sha256(b"left").hexdigest())
+        size = store.seal("build")
+        target = Path(tmp) / "deploy.bin"
+        copied = MultipartStore(path).export_file("build", target)
+        print(f"流式封存 {size} 字节并原子交付 {copied} 字节 -> {target.read_bytes()!r}")
+
 if __name__ == "__main__": main()

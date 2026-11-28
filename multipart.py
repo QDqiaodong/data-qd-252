@@ -7,12 +7,22 @@ actually completed with bytes reused from them, at which point every payload
 byte that no still-open upload needs is dropped.
 """
 import hashlib
+import os
 import sqlite3
+import tempfile
 from contextlib import closing
 
 
 class UploadError(Exception):
     pass
+
+
+# Limits enforced by the streaming entry points.  The original begin/put_part/
+# complete path keeps its historical, unrestricted behaviour.
+MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
+MAX_SEAL_PARTS = 256
+MAX_SEAL_PART_BYTES = 1 * 1024 * 1024
+_EXPORT_CHUNK = 256 * 1024
 
 
 _HEX = set("0123456789abcdef")
@@ -294,6 +304,147 @@ class MultipartStore:
                 self._prune_retired_payload(db, source_id)
             return body
 
+    # -- streaming seal / export -----------------------------------------
+    @staticmethod
+    def _check_external_id(upload_id):
+        if not isinstance(upload_id, str) or not upload_id:
+            raise ValueError("invalid upload id")
+
+    def _seal_header(self, db, upload_id):
+        """Return (state, retired, rowid) without materialising the result."""
+        row = db.execute(
+            "SELECT state, retired, rowid FROM uploads WHERE id=?", (upload_id,)).fetchone()
+        if row is None:
+            raise UploadError("unknown upload")
+        if row[1]:
+            raise UploadError("source_retired")
+        return row
+
+    @staticmethod
+    def _result_is_populated(typeof_result):
+        return typeof_result != "null"
+
+    def seal(self, upload_id):
+        """Seal an open ordinary upload in place, streaming into SQLite.
+
+        Only uploads that consist solely of ordinary parts are sealed here; a
+        reused-part upload keeps working through the legacy ``complete`` path.
+        The returned size is the verified artifact length.
+        """
+        self._check_external_id(upload_id)
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            state, retired, rowid = self._seal_header(db, upload_id)
+            if state == "complete":
+                size = db.execute("SELECT length(result) FROM uploads WHERE id=?",
+                                  (upload_id,)).fetchone()[0]
+                if size is None:
+                    raise UploadError("unknown upload")
+                return size
+            if db.execute("SELECT 1 FROM part_reuse WHERE upload_id=? LIMIT 1",
+                          (upload_id,)).fetchone() is not None:
+                raise UploadError("stream_reuse_unsupported")
+            count, expected_size, expected = db.execute(
+                "SELECT expected_parts, expected_size, expected_sha FROM uploads WHERE id=?",
+                (upload_id,)).fetchone()
+            if count > MAX_SEAL_PARTS or expected_size > MAX_ARTIFACT_BYTES:
+                raise UploadError("stream_limits")
+            # Metadata only: length() reads the BLOB header, never the payload.
+            stored, total, largest = db.execute(
+                "SELECT count(*), COALESCE(SUM(LENGTH(body)),0), COALESCE(MAX(LENGTH(body)),0) "
+                "FROM parts WHERE upload_id=?", (upload_id,)).fetchone()
+            if largest > MAX_SEAL_PART_BYTES or total > MAX_ARTIFACT_BYTES:
+                raise UploadError("stream_limits")
+            numbers = [r[0] for r in db.execute(
+                "SELECT part_no FROM parts WHERE upload_id=? ORDER BY part_no", (upload_id,))]
+            if stored != count or numbers != list(range(1, count + 1)):
+                raise UploadError("parts are incomplete")
+            if total != expected_size:
+                raise UploadError("assembled artifact does not match manifest")
+
+            # Publish into a zero-filled BLOB in the same statement that flips
+            # the state.  The row is never UPDATEd again once its payload has
+            # been written, so SQLite never has to materialise the artifact in
+            # Python memory.
+            db.execute("UPDATE uploads SET state='complete', result=zeroblob(?) WHERE id=?",
+                       (expected_size, upload_id))
+            digest = hashlib.sha256()
+            written = 0
+            with db.blobopen("uploads", "result", rowid, readonly=False) as sink:
+                for part_no in range(1, count + 1):
+                    body = db.execute("SELECT body FROM parts WHERE upload_id=? AND part_no=?",
+                                      (upload_id, part_no)).fetchone()[0]
+                    sink[written:written + len(body)] = body
+                    digest.update(body)
+                    written += len(body)
+            if written != expected_size or digest.hexdigest() != expected:
+                raise UploadError("assembled artifact does not match manifest")
+            db.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
+            return written
+
+    @staticmethod
+    def _check_destination(destination):
+        try:
+            path = os.fspath(destination)
+        except TypeError:
+            raise ValueError("invalid destination")
+        if not isinstance(path, str) or not path:
+            raise ValueError("invalid destination")
+        return path
+
+    def export_file(self, upload_id, destination):
+        """Copy a sealed artifact to ``destination`` atomically.
+
+        The destination is only replaced once the whole stored payload has
+        been read and verified against the manifest; any failure leaves the
+        previous destination contents (or its absence) untouched.
+        """
+        self._check_external_id(upload_id)
+        path = self._check_destination(destination)
+        with closing(self._db()) as db, db:
+            db.execute("BEGIN")
+            row = db.execute(
+                "SELECT state, retired, typeof(result), length(result), rowid, "
+                "expected_size, expected_sha FROM uploads WHERE id=?",
+                (upload_id,)).fetchone()
+            if row is None:
+                raise UploadError("not_published")
+            state, retired, kind, stored_size, rowid, expected_size, expected = row
+            if retired:
+                raise UploadError("source_retired")
+            if state != "complete" or not self._result_is_populated(kind) or stored_size is None:
+                raise UploadError("not_published")
+            if stored_size != expected_size:
+                raise UploadError("stored_digest_mismatch")
+
+            directory = os.path.dirname(path) or "."
+            fd, tmp_path = tempfile.mkstemp(prefix=".multipart-export-", dir=directory)
+            try:
+                digest = hashlib.sha256()
+                written = 0
+                with os.fdopen(fd, "wb") as out:
+                    if stored_size:
+                        with db.blobopen("uploads", "result", rowid, readonly=True) as source:
+                            while written < stored_size:
+                                chunk = source.read(min(_EXPORT_CHUNK, stored_size - written))
+                                if not chunk:
+                                    break
+                                digest.update(chunk)
+                                out.write(chunk)
+                                written += len(chunk)
+                    out.flush()
+                    os.fsync(out.fileno())
+                if written != stored_size or digest.hexdigest() != expected:
+                    raise UploadError("stored_digest_mismatch")
+                os.replace(tmp_path, path)
+                return written
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except FileNotFoundError:
+                    pass
+                raise
+
     def retire_superseded(self, source_id, successor_id):
         if (not isinstance(source_id, str) or not source_id or
                 not isinstance(successor_id, str) or not successor_id):
@@ -329,10 +480,11 @@ class MultipartStore:
 
     def status(self, upload_id):
         with closing(self._db()) as db:
-            row = db.execute("SELECT state,expected_parts,result FROM uploads WHERE id=?", (upload_id,)).fetchone()
+            row = db.execute("SELECT state,expected_parts,LENGTH(result) FROM uploads WHERE id=?",
+                             (upload_id,)).fetchone()
             if row is None:
                 raise UploadError("unknown upload")
             numbers = {r[0] for r in db.execute("SELECT part_no FROM parts WHERE upload_id=?", (upload_id,))}
             numbers |= {r[0] for r in db.execute("SELECT part_no FROM part_reuse WHERE upload_id=?", (upload_id,))}
             return {"state": row[0], "expected_parts": row[1], "received_parts": tuple(sorted(numbers)),
-                    "result_size": None if row[2] is None else len(row[2])}
+                    "result_size": row[2]}

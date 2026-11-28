@@ -203,3 +203,249 @@ class ReuseTest(unittest.TestCase):
         self.assertEqual(b"".join(self.payload_blobs()), b"YZw")
         self.assertEqual(self.store.complete("part"), self.BASE[4:7])
         self.assertEqual(self.payload_blobs(), [])
+
+
+class StreamTest(unittest.TestCase):
+    """The seal/export streaming entry points and their acceptance scenarios."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name); self.path = self.dir / "uploads.db"
+        self.store = MultipartStore(self.path)
+
+    def test_acceptance_order_digest_and_atomic_export(self):
+        # Part 2 arrives first; manifest wrongly claims arrival-order digest.
+        wrong = sha(b"rightleft"); right = sha(b"leftright")
+        self.store.begin("bad-order", 2, 9, wrong)
+        self.store.put_part("bad-order", 2, b"right", sha(b"right"))
+        self.store.put_part("bad-order", 1, b"left", sha(b"left"))
+        with self.assertRaises(UploadError) as ctx:
+            self.store.seal("bad-order")
+        self.assertEqual(str(ctx.exception), "assembled artifact does not match manifest")
+        reopened = MultipartStore(self.path)
+        self.assertEqual(reopened.status("bad-order")["received_parts"], (1, 2))
+        self.assertEqual(reopened.status("bad-order")["state"], "open")
+
+        destination = self.dir / "deploy.bin"
+        destination.write_bytes(b"previous")
+        # A digest-failed seal must not publish nor touch the destination.
+        with self.assertRaises(UploadError):
+            reopened.export_file("bad-order", destination)
+        self.assertEqual(destination.read_bytes(), b"previous")
+
+        # Same artifact, correct order digest, sealed and deliverable.
+        self.store.begin("good-order", 2, 9, right)
+        self.store.put_part("good-order", 2, b"right", sha(b"right"))
+        self.store.put_part("good-order", 1, b"left", sha(b"left"))
+        self.assertEqual(self.store.seal("good-order"), 9)
+        again = MultipartStore(self.path)
+        status = again.status("good-order")
+        self.assertEqual((status["state"], status["result_size"], status["received_parts"]),
+                         ("complete", 9, ()))
+        self.assertEqual(again.seal("good-order"), 9)
+        self.assertEqual(again.complete("good-order"), b"leftright")
+        self.assertEqual(again.export_file("good-order", destination), 9)
+        self.assertEqual(destination.read_bytes(), b"leftright")
+
+    def test_reuse_upload_seal_rejected_complete_still_works(self):
+        base = b"abcXYZwxyzLMN"
+        self.store.begin("src", 3, len(base), sha(base))
+        for no, body in enumerate((b"ab", b"cXYZw", b"xyzLMN"), 1):
+            self.store.put_part("src", no, body, sha(body))
+        self.store.seal("src")
+        self.store.begin("mix", 2, len(base) + 1, sha(base + b"!"))
+        self.store.reuse_parts("mix", [(1, "src", 0, len(base), sha(base))])
+        self.store.put_part("mix", 2, b"!", sha(b"!"))
+        with self.assertRaises(UploadError) as ctx:
+            self.store.seal("mix")
+        self.assertEqual(str(ctx.exception), "stream_reuse_unsupported")
+        self.assertEqual(self.store.complete("mix"), base + b"!")
+
+    def test_errors_limits_and_validation(self):
+        self.store.begin("open", 1, 2, sha(b"ab"))
+        self.store.put_part("open", 1, b"ab", sha(b"ab"))
+        with self.assertRaises(UploadError) as ctx:
+            self.store.export_file("open", self.dir / "x")
+        self.assertEqual(str(ctx.exception), "not_published")
+        for call in (lambda: self.store.seal("missing"), lambda: self.store.seal("")):
+            with self.assertRaises((UploadError, ValueError)):
+                call()
+        with self.assertRaises(ValueError):
+            self.store.export_file("open", b"bytes-path")
+        with self.assertRaises(ValueError):
+            self.store.export_file("open", 5)
+
+        self.store.begin("fat", 1, 2 * 1024 * 1024, sha(b"x" * (2 * 1024 * 1024)))
+        self.store.put_part("fat", 1, b"x" * (2 * 1024 * 1024), sha(b"x" * (2 * 1024 * 1024)))
+        with self.assertRaises(UploadError) as ctx:
+            self.store.seal("fat")
+        self.assertEqual(str(ctx.exception), "stream_limits")
+        self.assertEqual(self.store.status("fat")["state"], "open")
+
+        self.store.begin("many", 257, 0, sha(b""))
+        with self.assertRaises(UploadError) as ctx:
+            self.store.seal("many")
+        self.assertEqual(str(ctx.exception), "stream_limits")
+        self.assertEqual(self.store.status("many")["state"], "open")
+
+    def test_export_from_legacy_complete_and_digest_mismatch(self):
+        self.store.begin("old", 2, 4, sha(b"abcd"))
+        self.store.put_part("old", 1, b"ab", sha(b"ab"))
+        self.store.put_part("old", 2, b"cd", sha(b"cd"))
+        self.assertEqual(self.store.complete("old"), b"abcd")
+        destination = self.dir / "old.bin"
+        self.assertEqual(self.store.export_file("old", destination), 4)
+        self.assertEqual(destination.read_bytes(), b"abcd")
+        self.assertEqual(self.store.seal("old"), 4)
+
+        # Corrupt one stored byte: export must detect it and leave the file.
+        destination.write_bytes(b"KEEP")
+        with sqlite3.connect(self.path) as db:
+            rowid = db.execute("SELECT rowid FROM uploads WHERE id='old'").fetchone()[0]
+            with db.blobopen("uploads", "result", rowid, readonly=False) as blob:
+                blob[0:1] = b"Z"
+        with self.assertRaises(UploadError) as ctx:
+            self.store.export_file("old", destination)
+        self.assertEqual(str(ctx.exception), "stored_digest_mismatch")
+        self.assertEqual(destination.read_bytes(), b"KEEP")
+
+
+class ExportFailureTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name); self.path = self.dir / "uploads.db"
+        self.store = MultipartStore(self.path)
+        self.body = bytes(range(256)) * (8 * 1024)  # 2 MiB
+        self.store.begin("build", 2, len(self.body), sha(self.body))
+        half = len(self.body) // 2
+        self.store.put_part("build", 1, self.body[:half], sha(self.body[:half]))
+        self.store.put_part("build", 2, self.body[half:], sha(self.body[half:]))
+        self.store.seal("build")
+        self.destination = self.dir / "deploy.bin"
+
+    def test_write_failure_preserves_target_and_retries(self):
+        import resource
+        self.destination.write_bytes(b"LAST-GOOD-VERSION")
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, hard))
+        try:
+            with self.assertRaises(OSError):
+                self.store.export_file("build", self.destination)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertEqual(self.destination.read_bytes(), b"LAST-GOOD-VERSION")
+        leftovers = [n for n in self.dir.iterdir() if "multipart-export" in n.name]
+        self.assertEqual(leftovers, [])
+        self.assertEqual(self.store.status("build")["state"], "complete")
+        self.assertEqual(self.store.export_file("build", self.destination), len(self.body))
+        self.assertEqual(sha(self.destination.read_bytes()), sha(self.body))
+
+    def test_destination_absent_stays_absent_on_failure(self):
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, hard))
+        try:
+            with self.assertRaises(OSError):
+                self.store.export_file("build", self.destination)
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        self.assertFalse(self.destination.exists())
+        self.assertEqual([n for n in self.dir.iterdir() if "multipart-export" in n.name], [])
+
+
+_MEM_PROBE = r'''
+import hashlib, resource, sys
+sys.path.insert(0, sys.argv[1])
+from multipart import MultipartStore
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+def peak(): return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+db, dest, action, ident = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+chunk = bytes(range(256)) * 4096  # 1 MiB
+parts = 72
+if action == "setup":
+    store = MultipartStore(db)
+    store.begin(ident, parts, parts * len(chunk), sha(chunk * parts))
+    for no in range(1, parts + 1):
+        store.put_part(ident, no, chunk, sha(chunk))
+    print("ready")
+elif action == "seal":
+    before = peak(); size = MultipartStore(db).seal(ident)
+    print(size, peak() - before)
+elif action == "complete":
+    before = peak(); size = len(MultipartStore(db).complete(ident))
+    print(size, peak() - before)
+elif action == "export":
+    before = peak(); size = MultipartStore(db).export_file(ident, dest)
+    print(size, peak() - before)
+'''
+
+_MEM_LIMIT_KIB = 48 * 1024
+
+
+@unittest.skipUnless(__import__("sys").platform.startswith("linux"), "RSS probe needs Linux")
+class MemoryBoundTest(unittest.TestCase):
+    """72 MiB artifacts must seal and export with a small, bounded footprint."""
+
+    CHUNK = bytes(range(256)) * 4096
+    PARTS = 72
+
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name); self.db = self.dir / "big.db"; self.dest = self.dir / "big.bin"
+        self.project = Path(__file__).resolve().parent.parent
+
+    def _run(self, action, ident):
+        import subprocess, sys
+        script = self.dir / "probe.py"; script.write_text(_MEM_PROBE)
+        out = subprocess.run([sys.executable, str(script), str(self.project), str(self.db),
+                              str(self.dest), action, ident], capture_output=True, text=True, check=True)
+        return out.stdout.split()
+
+    def test_seal_and_export_are_memory_bounded(self):
+        self._run("setup", "sealed")
+        size, delta = self._run("seal", "sealed")
+        self.assertEqual(int(size), self.PARTS * len(self.CHUNK))
+        self.assertLessEqual(int(delta), _MEM_LIMIT_KIB)
+        size, delta = self._run("export", "sealed")
+        self.assertEqual(int(size), self.PARTS * len(self.CHUNK))
+        self.assertLessEqual(int(delta), _MEM_LIMIT_KIB)
+
+        self._run("setup", "legacy")
+        self._run("complete", "legacy")  # build a legacy result (memory not asserted)
+        size, delta = self._run("export", "legacy")
+        self.assertEqual(int(size), self.PARTS * len(self.CHUNK))
+        self.assertLessEqual(int(delta), _MEM_LIMIT_KIB)
+        self.assertEqual(sha(self.dest.read_bytes()), sha(self.CHUNK * self.PARTS))
+
+
+class StreamRetirementTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory(); self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name); self.path = self.dir / "uploads.db"
+        self.store = MultipartStore(self.path)
+        self.base = b"abcXYZwxyzLMN"
+        self.store.begin("src", 3, len(self.base), sha(self.base))
+        for no, body in enumerate((b"ab", b"cXYZw", b"xyzLMN"), 1):
+            self.store.put_part("src", no, body, sha(body))
+        self.assertEqual(self.store.seal("src"), len(self.base))
+
+    def test_retired_source_export_and_seal(self):
+        self.store.begin("succ", 2, 3, sha(b"ab+"))
+        self.store.reuse_parts("succ", [(1, "src", 0, 2, sha(b"ab"))])
+        self.store.put_part("succ", 2, b"+", sha(b"+"))
+        self.store.complete("succ")
+        self.assertEqual(self.store.retire_superseded("src", "succ"), 0)
+        reopened = MultipartStore(self.path)
+        with self.assertRaises(UploadError) as ctx:
+            reopened.export_file("src", self.dir / "src.bin")
+        self.assertEqual(str(ctx.exception), "source_retired")
+        with self.assertRaises(UploadError) as ctx:
+            reopened.seal("src")
+        self.assertEqual(str(ctx.exception), "source_retired")
+        self.assertFalse((self.dir / "src.bin").exists())
+        # Successor sealed earlier is still deliverable after reopen.
+        destination = self.dir / "succ.bin"
+        self.assertEqual(reopened.export_file("succ", destination), 3)
+        self.assertEqual(destination.read_bytes(), b"ab+")
