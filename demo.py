@@ -19,4 +19,18 @@ def main():
         assert result == payload and store.complete("build-7") == payload
         print(f"补齐后原子完成：{result.decode()}；重复完成返回同一制品")
 
+        # 增量上传：只发送变更分段，其余字节复用已校验的已完成制品。
+        base = b"abcXYZwxyzLMN"; pieces = (b"ab", b"cX", b"YZwx", b"yzLMN")
+        store.begin("base", 4, len(base), hashlib.sha256(base).hexdigest())
+        for no, piece in enumerate(pieces, 1):
+            store.put_part("base", no, piece, hashlib.sha256(piece).hexdigest())
+        store.complete("base")
+        store.begin("next", 2, len(base) + 1, hashlib.sha256(base + b"!").hexdigest())
+        store.reuse_parts("next", [(1, "base", 0, len(base), hashlib.sha256(base).hexdigest())])
+        store.put_part("next", 2, b"!", hashlib.sha256(b"!").hexdigest())
+        print(f"复用了 {store.status('next')['received_parts']}，新字节仅 1 个")
+        assert store.complete("next") == base + b"!"
+        retained = store.retire_superseded("base", "next")
+        print(f"替代完成后退役底稿，仅为未完成上传保留 {retained} 字节")
+
 if __name__ == "__main__": main()
