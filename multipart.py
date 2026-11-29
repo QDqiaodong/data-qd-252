@@ -24,6 +24,7 @@ import sqlite3
 import tempfile
 from collections.abc import Mapping
 from contextlib import closing
+from itertools import product
 
 
 class UploadError(Exception):
@@ -54,6 +55,18 @@ MAX_REPAIR_SPARES = 5
 MAX_INVENTORY_RETAINED = 128
 MAX_INVENTORY_HANDLES = 8
 MAX_INVENTORY_PAGE = 64
+
+# Build-executor worker cache (job admission over a shared local artifact set).
+MAX_CACHE_BYTES = 128 * 1024 * 1024
+MAX_CACHE_FETCH = 256 * 1024 * 1024
+MAX_CACHE_ARTIFACT_BYTES = 64 * 1024 * 1024
+MAX_CACHE_IDENTITIES = 64
+MAX_JOBS = 8
+MAX_JOB_ROLES = 8
+MAX_ROLE_CANDIDATES = 3
+MAX_CACHE_READ = 1 * 1024 * 1024
+MAX_CACHE_ID = 128
+_CACHE_CHUNK = 256 * 1024
 
 
 _HEX = set("0123456789abcdef")
@@ -1932,3 +1945,511 @@ class UploadHandoff:
             # The takeover is already durable on the target; the source's
             # bookkeeping is finished by the next reconciliation (_require).
             pass
+
+
+
+
+# --- build executor worker cache -------------------------------------------
+# A single executor runs several jobs at once.  Each job needs one artifact per
+# role (for example runtime bytes and symbol data).  Content is identified by
+# the published manifest ``(expected_size, expected_sha)``: equal bytes reached
+# through different roles, jobs or upload ids share one local copy.  A job is
+# admitted only when a whole set can be held inside the cache capacity and
+# fetched inside the call's budget; once admitted it keeps reading its own
+# verified bytes even if the upstream store later goes offline.
+
+_CACHE_SOURCE_ERROR = "cache_source_unavailable"
+
+
+class _CacheContent:
+    """One verified identity held locally; the bytes live in ``path``."""
+
+    __slots__ = ("size", "sha", "path", "refs", "born")
+
+    def __init__(self, size, sha, path, born):
+        self.size = size
+        self.sha = sha
+        self.path = path
+        self.refs = 0
+        self.born = born
+
+
+class _CacheJob:
+    __slots__ = ("roles", "signature", "bindings", "role_keys", "contents")
+
+    def __init__(self, roles, signature, bindings, role_keys, contents):
+        self.roles = roles
+        self.signature = signature
+        self.bindings = bindings
+        self.role_keys = role_keys
+        self.contents = contents
+
+
+def _cache_valid_id(value):
+    return isinstance(value, str) and 0 < len(value) <= MAX_CACHE_ID
+
+
+def _cache_valid_int(value, upper):
+    return type(value) is int and 0 <= value <= upper
+
+
+def _stream_published_artifact(store, upload_id, sink, digest):
+    """Stream one published, unretired artifact into ``sink``, hashing bytes.
+
+    Raises ``UploadError("cache_source_unavailable")`` when the bytes cannot be
+    produced and verified against the stored manifest.  The sink writes happen
+    outside the guarded source reads, so a local write failure keeps its own
+    ``OSError`` rather than looking like a bad source.
+    """
+    with closing(store._db()) as db, db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT state, retired, typeof(result), length(result), rowid, "
+            "expected_size, expected_sha FROM uploads WHERE id=?",
+            (upload_id,)).fetchone()
+        if row is None:
+            raise UploadError(_CACHE_SOURCE_ERROR)
+        state, retired, kind, stored, rowid, expected_size, expected_sha = row
+        if (retired or state != "complete" or type(expected_size) is not int or
+                not 1 <= expected_size <= MAX_CACHE_ARTIFACT_BYTES or
+                not _valid_sha(expected_sha)):
+            raise UploadError(_CACHE_SOURCE_ERROR)
+        if store._protected_row(db, upload_id) is not None:
+            try:
+                body = store._read_protected(db, upload_id)
+            except UploadError:
+                raise UploadError(_CACHE_SOURCE_ERROR)
+            if len(body) != expected_size or hashlib.sha256(body).hexdigest() != expected_sha:
+                raise UploadError(_CACHE_SOURCE_ERROR)
+            digest.update(body)
+            sink.write(body)
+            return len(body)
+        if kind == "null" or stored is None or stored != expected_size:
+            raise UploadError(_CACHE_SOURCE_ERROR)
+        total = 0
+        try:
+            with db.blobopen("uploads", "result", rowid, readonly=True) as source:
+                while total < stored:
+                    try:
+                        chunk = source.read(min(_CACHE_CHUNK, stored - total))
+                    except (sqlite3.Error, OSError):
+                        raise UploadError(_CACHE_SOURCE_ERROR)
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    sink.write(chunk)
+                    total += len(chunk)
+        except sqlite3.Error:
+            raise UploadError(_CACHE_SOURCE_ERROR)
+        if total != expected_size or digest.hexdigest() != expected_sha:
+            raise UploadError(_CACHE_SOURCE_ERROR)
+        return total
+
+
+class WorkerCache:
+    """A bounded local artifact cache with all-or-nothing job admission.
+
+    ``store`` is an existing :class:`MultipartStore`; ``cache_dir`` is an empty
+    directory owned exclusively by this instance.  Jobs and cached bytes live
+    only for the lifetime of the instance; ``close`` releases every job and
+    empties the directory.  The upstream store, volumes and uploads are not
+    owned or closed here.
+    """
+
+    def __init__(self, store, cache_dir, *, capacity_bytes):
+        if not isinstance(store, MultipartStore):
+            raise ValueError("store must be a MultipartStore")
+        try:
+            directory = os.fspath(cache_dir)
+        except TypeError:
+            raise ValueError("invalid cache directory")
+        if not isinstance(directory, str) or not directory:
+            raise ValueError("invalid cache directory")
+        if type(capacity_bytes) is not int or not 1 <= capacity_bytes <= MAX_CACHE_BYTES:
+            raise ValueError("invalid cache capacity")
+        self.store = store
+        self.cache_dir = directory
+        self.capacity_bytes = capacity_bytes
+        self._closed = False
+        self._contents = {}   # (size, sha) -> _CacheContent
+        self._jobs = {}       # job_id -> _CacheJob
+        self._seq = 0
+
+    # -- lifecycle --------------------------------------------------------
+    def close(self):
+        """Release every job and empty this instance's cache directory."""
+        if self._closed:
+            return None
+        self._closed = True
+        self._jobs.clear()
+        self._contents.clear()
+        try:
+            names = os.listdir(self.cache_dir)
+        except OSError:
+            names = []
+        for name in names:
+            try:
+                os.unlink(os.path.join(self.cache_dir, name))
+            except OSError:
+                pass
+        return None
+
+    def _guard_open(self):
+        if self._closed:
+            raise UploadError("cache_closed")
+
+    # -- argument parsing -------------------------------------------------
+    @staticmethod
+    def _parse_slots(slots):
+        if isinstance(slots, (str, bytes, bytearray)):
+            raise ValueError("invalid slots")
+        try:
+            slots = list(slots)
+        except TypeError:
+            raise ValueError("invalid slots")
+        if not 1 <= len(slots) <= MAX_JOB_ROLES:
+            raise ValueError("invalid slots")
+        parsed = []
+        seen_roles = set()
+        for slot in slots:
+            if isinstance(slot, (str, bytes, bytearray)):
+                raise ValueError("invalid slot")
+            try:
+                role, upload_ids = slot
+            except (TypeError, ValueError):
+                raise ValueError("invalid slot")
+            if not _cache_valid_id(role) or role in seen_roles:
+                raise ValueError("invalid slot role")
+            seen_roles.add(role)
+            if isinstance(upload_ids, (str, bytes, bytearray)):
+                raise ValueError("invalid slot candidates")
+            try:
+                upload_ids = list(upload_ids)
+            except TypeError:
+                raise ValueError("invalid slot candidates")
+            if not 1 <= len(upload_ids) <= MAX_ROLE_CANDIDATES:
+                raise ValueError("invalid slot candidates")
+            if any(not _cache_valid_id(upload_id) for upload_id in upload_ids):
+                raise ValueError("invalid slot candidates")
+            if len(set(upload_ids)) != len(upload_ids):
+                raise ValueError("duplicate candidate in slot")
+            parsed.append((role, tuple(upload_ids)))
+        return parsed
+
+    # -- local cache ------------------------------------------------------
+    def _path_for(self, key):
+        size, sha = key
+        return os.path.join(self.cache_dir, f"{sha}-{size}.blob")
+
+    def _cached(self, key):
+        """Return the held content for ``key`` only while its file is present."""
+        content = self._contents.get(key)
+        if content is None:
+            return None
+        try:
+            if os.path.getsize(content.path) == content.size:
+                return content
+        except OSError:
+            pass
+        return None
+
+    def _dir_bytes(self):
+        total = 0
+        try:
+            names = os.listdir(self.cache_dir)
+        except OSError:
+            return 0
+        for name in names:
+            try:
+                total += os.path.getsize(os.path.join(self.cache_dir, name))
+            except OSError:
+                pass
+        return total
+
+    def _snapshot(self, upload_ids):
+        """Freeze candidate manifests at the start of the call."""
+        manifests = {}
+        try:
+            with closing(self.store._db()) as db:
+                for upload_id in upload_ids:
+                    row = db.execute(
+                        "SELECT state, retired, expected_size, expected_sha "
+                        "FROM uploads WHERE id=?", (upload_id,)).fetchone()
+                    if row is None:
+                        continue
+                    state, retired, size, sha = row
+                    if state != "complete" or retired:
+                        continue
+                    if type(size) is not int or not 1 <= size <= MAX_CACHE_ARTIFACT_BYTES:
+                        continue
+                    if not _valid_sha(sha):
+                        continue
+                    manifests[upload_id] = (size, sha)
+        except sqlite3.Error:
+            pass
+        return manifests
+
+    # -- plan selection ---------------------------------------------------
+    def _evaluate(self, roles, manifests, excluded, pinned_keys, pinned_bytes, remaining):
+        """Return ``(plan, error)`` where plan is a role->id list or None.
+
+        ``error`` is one of ``unavailable``/``capacity``/``budget`` when no
+        plan is feasible, matching the documented failure classes.
+        """
+        role_options = []
+        for role, upload_ids in roles:
+            options = []
+            for position, upload_id in enumerate(upload_ids):
+                if upload_id in excluded:
+                    continue
+                manifest = manifests.get(upload_id)
+                if manifest is not None:
+                    options.append((position, upload_id, manifest))
+            if not options:
+                return None, "unavailable"
+            role_options.append((role, options))
+
+        best = None
+        best_key = None
+        capacity_feasible = False
+        for combo in product(*(options for _, options in role_options)):
+            idents = {}
+            for _, _, manifest in combo:
+                idents[manifest] = manifest[0]
+            union = set(idents) | pinned_keys
+            if len(union) > MAX_CACHE_IDENTITIES:
+                continue
+            union_bytes = pinned_bytes + sum(
+                size for key_key, size in idents.items() if key_key not in pinned_keys)
+            if union_bytes > self.capacity_bytes:
+                continue
+            capacity_feasible = True
+            missing = sum(size for key_key, size in idents.items()
+                          if self._cached(key_key) is None)
+            if missing > remaining:
+                continue
+            key = (missing, tuple(position for position, _, _ in combo))
+            if best_key is None or key < best_key:
+                best_key = key
+                best = [(role, upload_id) for (role, _), (_, upload_id, _)
+                        in zip(role_options, combo)]
+        if best is not None:
+            return best, None
+        if not capacity_feasible:
+            return None, "capacity"
+        return None, "budget"
+
+    # -- space management -------------------------------------------------
+    def _make_room(self, identities, pinned_keys):
+        """Evict unpinned content until the plan fits, or raise ``cache_capacity``.
+
+        Capacity must hold the union of pinned content and the plan's
+        identities.  Content referenced by a live job is never evicted.
+        """
+        union = pinned_keys | set(identities)
+        union_bytes = sum(self._contents[k].size for k in pinned_keys
+                          if k in self._contents) + sum(
+            size for key_key, size in identities.items() if key_key not in pinned_keys)
+        if union_bytes > self.capacity_bytes:
+            raise UploadError("cache_capacity")
+        # Bytes that must still be written for identities not already present.
+        missing = sum(size for key_key, size in identities.items()
+                      if self._cached(key_key) is None)
+        new_count = sum(1 for key_key in identities if self._cached(key_key) is None)
+        # Overflow beyond capacity, measured against the space actually free
+        # (so dangling temporary files are also accounted for).
+        excess = self._dir_bytes() + missing - self.capacity_bytes
+        # Identities being staged count too: held plus new must stay within the
+        # identity cap, so unpinned leftovers are evicted as needed.
+        over_count = len(self._contents) + new_count - MAX_CACHE_IDENTITIES
+        if excess <= 0 and over_count <= 0:
+            return
+        # Oldest unpinned content first; it is reused only on a later hit.
+        victims = sorted(
+            ((content.born, key_key, content)
+             for key_key, content in self._contents.items()
+             if content.refs == 0 and key_key not in union))
+        length = self._dir_bytes()
+        removed = 0
+        for _, key_key, content in victims:
+            if length <= self.capacity_bytes - missing and removed >= over_count:
+                break
+            try:
+                os.unlink(content.path)
+                length -= content.size
+            except OSError:
+                pass
+            self._contents.pop(key_key, None)
+            removed += 1
+        if length > self.capacity_bytes - missing or removed < over_count:
+            raise UploadError("cache_capacity")
+
+    # -- fetch ------------------------------------------------------------
+    def _fetch(self, upload_id, key):
+        """Stage one identity from ``upload_id`` into its content file."""
+        size, sha = key
+        fd, tmp_path = tempfile.mkstemp(prefix=".cache-fetch-", dir=self.cache_dir)
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(fd, "wb") as sink:
+                _stream_published_artifact(self.store, upload_id, sink, digest)
+            if os.path.getsize(tmp_path) != size:
+                raise UploadError(_CACHE_SOURCE_ERROR)
+            os.replace(tmp_path, self._path_for(key))
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return self._path_for(key)
+
+    def _adopt(self, key, path):
+        self._seq += 1
+        content = _CacheContent(key[0], key[1], path, self._seq)
+        self._contents[key] = content
+        return content
+
+    # -- acquire ----------------------------------------------------------
+    def acquire(self, job_id, slots, max_fetch_bytes):
+        """Admit a job over the given ordered ``(role, upload_ids)`` slots."""
+        self._guard_open()
+        if not _cache_valid_id(job_id):
+            raise ValueError("invalid job id")
+        roles = self._parse_slots(slots)
+        if not _cache_valid_int(max_fetch_bytes, MAX_CACHE_FETCH):
+            raise ValueError("invalid fetch budget")
+
+        signature = (tuple(roles), max_fetch_bytes)
+        existing = self._jobs.get(job_id)
+        if existing is not None:
+            if existing.signature != signature:
+                raise UploadError("cache_job_conflict")
+            return {"bindings": dict(existing.bindings), "attempted": ()}
+        if len(self._jobs) >= MAX_JOBS:
+            raise UploadError("cache_job_limit")
+
+        seen = []
+        for _, upload_ids in roles:
+            for upload_id in upload_ids:
+                if upload_id not in seen:
+                    seen.append(upload_id)
+        manifests = self._snapshot(seen)
+
+        pinned_keys = set()
+        for job in self._jobs.values():
+            pinned_keys |= job.contents
+        pinned_bytes = sum(self._contents[k].size for k in pinned_keys
+                           if k in self._contents)
+
+        remaining = max_fetch_bytes
+        attempted = []
+        excluded = set()
+
+        while True:
+            plan, error = self._evaluate(
+                roles, manifests, excluded, pinned_keys, pinned_bytes, remaining)
+            if plan is None:
+                code = {"unavailable": "cache_unavailable",
+                        "capacity": "cache_capacity",
+                        "budget": "cache_fetch_budget"}[error]
+                raise self._error(code, attempted)
+
+            identities = {}
+            for role, upload_id in plan:
+                manifest = manifests[upload_id]
+                identities[manifest] = manifest[0]
+            try:
+                self._make_room(identities, pinned_keys)
+            except UploadError as exc:
+                raise self._error(str(exc), attempted)
+
+            ready = {}
+            failed_upload = None
+            for role, upload_id in plan:
+                key = manifests[upload_id]
+                if key in ready:
+                    continue
+                content = self._cached(key)
+                if content is not None:
+                    ready[key] = content
+                    continue
+                # Charged as soon as the fetch starts, even if the bytes are
+                # rejected afterwards.
+                remaining -= key[0]
+                attempted.append((upload_id, key[0]))
+                try:
+                    path = self._fetch(upload_id, key)
+                except UploadError:
+                    failed_upload = upload_id
+                    break
+                ready[key] = self._adopt(key, path)
+            if failed_upload is not None:
+                # Exclude only this upload id; verified content fetched earlier
+                # in this round stays as a warm cache for the next plan.
+                excluded.add(failed_upload)
+                continue
+
+            bindings = {}
+            role_keys = {}
+            for role, upload_id in plan:
+                key = manifests[upload_id]
+                bindings[role] = upload_id
+                role_keys[role] = key
+            for content in ready.values():
+                content.refs += 1
+            self._jobs[job_id] = _CacheJob(
+                tuple(role for role, _ in roles), signature, bindings,
+                role_keys, set(ready))
+            return {"bindings": bindings, "attempted": tuple(attempted)}
+
+    # -- read / release ---------------------------------------------------
+    def read(self, job_id, role, start, stop):
+        """Read ``[start, stop)`` from the job's locally bound verified content."""
+        self._guard_open()
+        if not _cache_valid_id(job_id):
+            raise ValueError("invalid job id")
+        if not _cache_valid_id(role):
+            raise ValueError("invalid role")
+        if type(start) is not int or type(stop) is not int:
+            raise ValueError("invalid range")
+        job = self._jobs.get(job_id)
+        if job is None:
+            raise UploadError("cache_job_unknown")
+        if role not in job.role_keys:
+            raise UploadError("cache_role_unknown")
+        key = job.role_keys[role]
+        content = self._cached(key)
+        if content is None:
+            raise UploadError("cache_job_unknown")
+        size = content.size
+        if start < 0 or stop < start or start > size or stop > size:
+            raise UploadError("cache_range")
+        if stop - start > MAX_CACHE_READ:
+            raise ValueError("range too large")
+        if start == stop:
+            return b""
+        with open(content.path, "rb") as source:
+            source.seek(start)
+            return source.read(stop - start)
+
+    def release(self, job_id):
+        """End a job (idempotent); its verified bytes stay available as cache."""
+        self._guard_open()
+        if not _cache_valid_id(job_id):
+            raise ValueError("invalid job id")
+        job = self._jobs.pop(job_id, None)
+        if job is None:
+            return None
+        for key in job.contents:
+            content = self._contents.get(key)
+            if content is not None and content.refs > 0:
+                content.refs -= 1
+        return None
+
+    # -- helpers ----------------------------------------------------------
+    @staticmethod
+    def _error(code, attempted):
+        exc = UploadError(code)
+        exc.attempted = tuple(attempted)
+        return exc

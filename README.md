@@ -175,5 +175,42 @@ store.retire_superseded("base-a", "next")      # 句柄已翻过 base-a/已归�
 handle.close()
 ```
 
+## 构建执行器的共享制品缓存与作业准入
 
-运行：python3 -m unittest discover -s tests -v；python3 demo.py；python3 tests/acceptance_handoff.py；python3 tests/acceptance_inventory.py；python3 tests/acceptance_budget.py（32,768 件旧库的工作量上限）。
+`WorkerCache(store, cache_dir, capacity_bytes=...)` 让同一执行器的多项作业共享一份有限的本地制品缓存。`store` 是现有 `MultipartStore`，`cache_dir` 是由本实例独占的空目录；缓存与作业只在实例生命周期内有效，`close()` 释放所有作业并清空本实例的缓存（可重复调用）。关闭后的业务调用报 `cache_closed`。
+
+`acquire(job_id, slots, max_fetch_bytes)` 接受有序的 `(role, upload_ids)` 序列（1–8 个不同角色，每角色 1–3 个互异候选）。内容身份是已发布清单的 `(expected_size, expected_sha)`：相同字节跨角色、作业和上传 ID 只占一次本地空间。选定的一套方案须让「现有作业必留内容 ∪ 本方案内容」放得进 `capacity_bytes`，且其中需新取的部分放得进本次额度；在所有可行方案里取新取字节最少者，相同则按各角色候选的零起点位置取字典序最小。成功返回 `{"bindings": dict, "attempted": tuple}`，`attempted` 按实际尝试顺序列出 `(upload_id, charged_bytes)`，缓存命中不列入。同一 `job_id` 用相同角色/候选顺序与额度重试返回原绑定和空 `attempted`；改变参数报 `cache_job_conflict`。最多 8 项作业，已有作业的重试优先，新作业超限报 `cache_job_limit`。
+
+取件时按角色顺序兑现：新内容在首个需要它的角色处使用该角色选中的上传 ID 开始一次取件，**开始即按清单大小扣减额度**，即使随后校验失败也照扣不退。取出的字节必须与清单长度和 SHA-256 相符（普通完成件与可读保护件都支持）；若该 ID 的源数据读不出经验证的内容，则排除这个 ID 并重选整套方案，已发生的扣费不退。宿主本地缓存写入失败保留原 `OSError`，不当作源内容失败重选。一项作业一旦生效，就只从本地经验证的内容读取，上游离线也不影响。
+
+`read(job_id, role, start, stop)` 从作业绑定的本地内容读取零起点半开区间（允许空区间，单次至多 1 MiB）。`release(job_id)` 结束作业并返回 `None`（可重复调用）；释放只减少引用，经验证内容仍留下供后续命中，最后引用它的作业释放后才具备淘汰资格。未知作业报 `cache_job_unknown`，作业内无此角色报 `cache_role_unknown`，越界报 `cache_range`。
+
+无解时的三类异常都带 `attempted`：某角色已无合格候选报 `cache_unavailable`；全体角色仍有候选但都放不进容量（含必留内容）报 `cache_capacity`；其余（如需要的新取字节超出本次额度）报 `cache_fetch_budget`。初次无解时不取件、不淘汰；执行过取件后再失败时，未被作业引用的旧缓存可已淘汰，本次成功核验的内容也可留作热缓存。
+
+```python
+import hashlib
+from multipart import MultipartStore, WorkerCache, UploadError
+
+sha = lambda b: hashlib.sha256(b).hexdigest()
+store = MultipartStore("/srv/builds.sqlite")
+# ... runtime / symbols 等制品已通过 begin/put_part/seal 发布 ...
+cache = WorkerCache(store, "/var/tmp/worker-cache", capacity_bytes=8 * 1024 * 1024)
+got = cache.acquire(
+    "job-7",
+    [("runtime", ["runtime-a", "runtime-b"]), ("symbols", ["symbols-x"])],
+    max_fetch_bytes=8 * 1024 * 1024)
+print(got["bindings"], got["attempted"])        # 选中 ID 与本次实际扣费
+data = cache.read("job-7", "runtime", 0, 4096)  # 只读所需小区间
+cache.release("job-7")
+cache.close()
+
+# cache_capacity: 方案连同必留内容放不进容量；cache_fetch_budget: 需要的新取字节超额度。
+# 取件一开始就扣费，源数据随后校验失败也不退回——同内容的其他合格 ID 仍可再选。
+try:
+    cache.acquire("job-8", [("runtime", ["runtime-a"])], 0)
+except UploadError:
+    pass                                           # 关闭后这里会得到 cache_closed
+```
+
+
+运行：python3 -m unittest discover -s tests -v；python3 demo.py；python3 tests/acceptance_handoff.py；python3 tests/acceptance_inventory.py；python3 tests/acceptance_cache.py；python3 tests/acceptance_budget.py（32,768 件旧库的工作量上限）。
