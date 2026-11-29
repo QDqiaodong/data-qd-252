@@ -137,4 +137,43 @@ assert target.status("compiler")["state"] == "complete"
 
 冻结前发现目标同编号不同分段时，`freeze` 报 `handoff_conflict` 而源保持可写；修正冲突（例如换批次或先清理目标错误分段）后重试 `freeze` 即可，或调用 `cancel` 解除预留、丢弃暂存，两端原有确认保持不变。
 
-运行：python3 -m unittest discover -s tests -v；python3 demo.py；python3 tests/acceptance_handoff.py。
+## 已发布制品盘点与退役限流
+
+核对方需要分页读取已发布制品的 ID、大小与摘要，页面之间可能长时间停顿。`MultipartStore(path, *, inventory_retained_limit=None)` 的该关键字省略时行为完全照旧：`start_inventory()` 报 `UploadError("inventory_disabled")`。设为 0–128 的整数即开启（`bool` 与其他类型报 `ValueError`），表示本库当前最多为盘点保留多少条**已退役**的制品元数据。首次开启后，同一库的后续业务实例仍以开启方式打开；`UploadHandoff` 对每端使用其各自的库实例。
+
+`start_inventory()` 返回一个盘点句柄，固定调用时库中已完成且未退役的制品集合与清单值。首次在库中启用时，先前已有的完成件按 SQLite `BINARY` 的 ID 顺序排在前面，此后新发布的接在后面；重开同一个库仍保持该顺序。同一实例最多 8 个尚未走完且未关闭的句柄，超过报 `inventory_busy`。盘点只保留元数据（大小、摘要、顺序），不复制整份清单，也不让旧载荷因盘点多留一份；句柄闲置时不持有读事务，外部连接可正常对 WAL 库做 checkpoint。
+
+- `page(limit)` 的 `limit` 为 1–64，返回 `{"rows": tuple, "done": bool}`，每行是 `(upload_id, expected_size, expected_sha)`。按首次发布顺序推进，最后一页（含空清单第一页）为 `done=True`；读完自动归还句柄名额，继续翻页得到空元组与 `done=True`；只有成功返回才推进，失败可从同一位置重试。盘点期间后发布的制品不进入该句柄；已纳入的未读项即使后来退役，仍交付原清单值。
+- `close()` 提前放弃未读部分并返回 `None`，可重复调用；关闭后翻页报 `inventory_closed`。
+- 首次发布包括旧 `complete`、`seal`、`seal_redundant`，以及 `UploadHandoff.activate` 在目标库实际发布的完成件（整批成功时按原 `upload_ids` 顺序追加；暂存、失败的整批激活与接管后仍开放的件都不产生清单项）。重复封存、重复激活、降级读或修复卷都不重新排位。保护件按已完成的清单元数据列出，卸载卷不会让它消失；任何发布失败都不留下盘点可见项。
+
+`retire_superseded` 的原语义不变。对符合原条件的首次退役，若仍有至少一个未关闭句柄尚未读到该底稿，就要占一条保留名额（同一元数据被多个句柄需要只占一条）；若新增会超限，报 `UploadError("inventory_retention_full")` 且本次退役不生效，原件仍可用旧入口读取。全部句柄都已读到、从未纳入该件或已关闭时不占额度，即使其他件已占满也能退役；最后一个需要的句柄翻过该项或关闭后立即归还名额，允许重试先前受限的退役。
+
+```python
+import hashlib
+from multipart import MultipartStore, UploadError
+
+sha = lambda data: hashlib.sha256(data).hexdigest()
+store = MultipartStore("live.sqlite", inventory_retained_limit=1)   # 最多保留 1 条退役元数据
+# ... base-a/base-b/base-c 及复用它们的 next、仍借用 base-b 的 borrower 已就绪 ...
+handle = store.start_inventory()
+try:
+    handle.page(2)                             # 固定快照，稍后从原位置续读
+except UploadError:
+    pass
+store.retire_superseded("base-b", "next")      # 抢占唯一保留名额
+try:
+    store.retire_superseded("base-a", "next")  # 名额已满
+except UploadError as exc:
+    assert str(exc) == "inventory_retention_full"
+    store.complete("base-a")                   # 原件仍可读，稍后重试同一调用
+for _ in range(10):
+    page = handle.page(2)                       # 仍交付已退役 base-b 的原清单值
+    if page["done"]:
+        break
+store.retire_superseded("base-a", "next")      # 句柄已翻过 base-a/已归还名额后成功
+handle.close()
+```
+
+
+运行：python3 -m unittest discover -s tests -v；python3 demo.py；python3 tests/acceptance_handoff.py；python3 tests/acceptance_inventory.py；python3 tests/acceptance_budget.py（32,768 件旧库的工作量上限）。

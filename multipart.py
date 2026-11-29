@@ -50,6 +50,11 @@ REDUNDANT_MAX_BYTES = 16 * 1024 * 1024
 MAX_VOLUME_DIRS = 8
 MAX_REPAIR_SPARES = 5
 
+# Inventory (paged listing of published artifacts) limits.
+MAX_INVENTORY_RETAINED = 128
+MAX_INVENTORY_HANDLES = 8
+MAX_INVENTORY_PAGE = 64
+
 
 _HEX = set("0123456789abcdef")
 
@@ -69,10 +74,19 @@ def _merge(ranges):
 
 
 class MultipartStore:
-    def __init__(self, path, *, volume_dirs=None):
+    def __init__(self, path, *, volume_dirs=None, inventory_retained_limit=None):
         self.path = str(path)
         self._key = os.path.realpath(self.path)
         self.volumes = self._validate_volume_dirs(volume_dirs)
+        if inventory_retained_limit is not None:
+            if (type(inventory_retained_limit) is not int or
+                    not 0 <= inventory_retained_limit <= MAX_INVENTORY_RETAINED):
+                raise ValueError("invalid inventory retained limit")
+        self._inventory_enabled = False
+        self._inventory_limit = 0
+        self._inventory_setup_warned = False
+        self._inventory_handles = set()
+        self._inventory_reserved = {}
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS uploads (
@@ -130,6 +144,16 @@ class MultipartStore:
                     length INTEGER NOT NULL, digest TEXT NOT NULL,
                     PRIMARY KEY(handoff_id, upload_id, part_no)
                 );
+                CREATE TABLE IF NOT EXISTS inventory_meta (
+                    key TEXT PRIMARY KEY, value INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS inventory_order (
+                    upload_id TEXT PRIMARY KEY,
+                    seq INTEGER NOT NULL UNIQUE,
+                    created_clock INTEGER NOT NULL,
+                    retired_clock INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS inventory_order_seq ON inventory_order(seq);
                 PRAGMA foreign_keys=ON;
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
@@ -137,6 +161,180 @@ class MultipartStore:
                 db.execute("ALTER TABLE uploads ADD COLUMN retired INTEGER NOT NULL DEFAULT 0")
             if "retired_successor" not in columns:
                 db.execute("ALTER TABLE uploads ADD COLUMN retired_successor TEXT")
+            self._setup_inventory(db, inventory_retained_limit)
+
+    # -- inventory bookkeeping -------------------------------------------
+    def _setup_inventory(self, db, requested_limit):
+        """Enable or re-open the paged inventory for this store file.
+
+        The very first enable indexes every already-published artifact once,
+        in SQLite ``BINARY`` id order, tagged with the store clock at that
+        moment.  Later opens only restore the enabled flag and retention
+        limit; the recorded order, sequence and retirement clocks persist.
+        Handles never survive a reopen.
+        """
+        if requested_limit is None:
+            # Omitting the keyword keeps the legacy instance behaviour even
+            # for a file whose inventory was enabled earlier; business
+            # instances for such a file open it with an explicit limit.
+            return
+        meta = dict(db.execute("SELECT key, value FROM inventory_meta"))
+        if meta.get("enabled"):
+            db.execute("UPDATE inventory_meta SET value=? WHERE key='retained_limit'",
+                       (requested_limit,))
+            self._inventory_enabled = True
+            self._inventory_limit = requested_limit
+            self._inventory_index_untracked(db)
+            return
+        db.executescript("""
+            INSERT OR IGNORE INTO inventory_meta(key,value) VALUES('next_seq',1);
+            INSERT OR IGNORE INTO inventory_meta(key,value) VALUES('next_clock',1);
+            INSERT OR IGNORE INTO inventory_meta(key,value) VALUES('enabled',1);
+        """)
+        db.execute("INSERT INTO inventory_meta(key,value) VALUES('retained_limit',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (requested_limit,))
+        now = self._inventory_clock(db)
+        db.execute(
+            "INSERT INTO inventory_order(upload_id,seq,created_clock) "
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id), ? FROM uploads "
+            "WHERE state='complete' AND retired=0", (now,))
+        count = db.execute("SELECT COUNT(*) FROM inventory_order").fetchone()[0]
+        db.execute("UPDATE inventory_meta SET value=? WHERE key='next_seq'", (count + 1,))
+        self._inventory_enabled = True
+        self._inventory_limit = requested_limit
+
+    @staticmethod
+    def _inventory_index_untracked(db):
+        """Append completed artifacts a non-inventory instance published.
+
+        Such instances only skip the per-publication insert, so a later
+        explicit open discovers them here.  They come after every recorded
+        entry, in ``BINARY`` id order, tagged with a fresh clock so handles
+        started before this open do not see them.
+        """
+        untracked = db.execute(
+            "SELECT id FROM uploads WHERE state='complete' AND retired=0 "
+            "AND id NOT IN (SELECT upload_id FROM inventory_order) ORDER BY id"
+        ).fetchall()
+        if not untracked:
+            return
+        clock = MultipartStore._inventory_clock(db)
+        seq = db.execute(
+            "SELECT value FROM inventory_meta WHERE key='next_seq'").fetchone()[0]
+        db.executemany(
+            "INSERT INTO inventory_order(upload_id,seq,created_clock) VALUES(?,?,?)",
+            [(row[0], seq + i, clock) for i, row in enumerate(untracked)])
+        db.execute("UPDATE inventory_meta SET value=? WHERE key='next_seq'",
+                   (seq + len(untracked),))
+
+    @staticmethod
+    def _inventory_clock(db):
+        """Advance and return the store-wide publication clock."""
+        clock = db.execute(
+            "SELECT value FROM inventory_meta WHERE key='next_clock'").fetchone()[0]
+        db.execute("UPDATE inventory_meta SET value=? WHERE key='next_clock'", (clock + 1,))
+        return clock
+
+    @staticmethod
+    def _inventory_active(db):
+        row = db.execute(
+            "SELECT value FROM inventory_meta WHERE key='enabled'").fetchone()
+        return row is not None and row[0]
+
+    def _inventory_publish(self, db, upload_ids):
+        """Append freshly published artifacts in order; existing ids keep place.
+
+        The file's enabled flag, not the instance keyword, decides whether a
+        publication is recorded: a legacy instance is never the business
+        instance, but ``UploadHandoff.activate`` may publish through one.  Only
+        order/seq/clock rows are touched; size and digest stay in ``uploads``,
+        so nothing is copied per handle.  Repeated seals and activations of the
+        same id hit ON CONFLICT and keep their original position.
+        """
+        if not self._inventory_active(db):
+            return
+        clock = self._inventory_clock(db)
+        seq = db.execute("SELECT value FROM inventory_meta WHERE key='next_seq'").fetchone()[0]
+        for upload_id in upload_ids:
+            cursor = db.execute(
+                "INSERT INTO inventory_order(upload_id,seq,created_clock) VALUES(?,?,?) "
+                "ON CONFLICT(upload_id) DO NOTHING", (upload_id, seq, clock))
+            if cursor.rowcount:
+                seq += 1
+        db.execute("UPDATE inventory_meta SET value=? WHERE key='next_seq'", (seq,))
+
+    # -- retention reservations ------------------------------------------
+    # A reservation protects one retired artifact's inventory metadata while
+    # at least one open handle froze it in its snapshot but has not yet paged
+    # past it.  An artifact published after a handle started, or one retired
+    # at or before it started, is not that handle's concern.
+    def _inventory_unread(self, handle, seq, created_clock, retired_clock):
+        return (not handle.closed and
+                created_clock <= handle.start_clock < retired_clock and
+                handle.cursor < seq)
+
+    def _inventory_needed(self, seq, created_clock, retired_clock):
+        return any(self._inventory_unread(handle, seq, created_clock, retired_clock)
+                   for handle in self._inventory_handles)
+
+    def _inventory_release_reservations(self):
+        for upload_id, (seq, created_clock, retired_clock) in \
+                list(self._inventory_reserved.items()):
+            if not self._inventory_needed(seq, created_clock, retired_clock):
+                del self._inventory_reserved[upload_id]
+
+    def _inventory_reserve(self, db, upload_id, retired_clock):
+        row = db.execute(
+            "SELECT seq, created_clock FROM inventory_order WHERE upload_id=?",
+            (upload_id,)).fetchone()
+        if row is None:
+            return
+        seq, created_clock = row
+        if not self._inventory_needed(seq, created_clock, retired_clock):
+            return
+        if upload_id not in self._inventory_reserved:
+            if len(self._inventory_reserved) >= self._inventory_limit:
+                raise UploadError("inventory_retention_full")
+            self._inventory_reserved[upload_id] = (seq, created_clock, retired_clock)
+
+    def _inventory_handle_done(self, handle):
+        self._inventory_handles.discard(handle)
+        self._inventory_release_reservations()
+
+    def _inventory_page(self, handle, limit):
+        with closing(self._db()) as db:
+            rows = db.execute(
+                "SELECT o.upload_id, u.expected_size, u.expected_sha, o.seq "
+                "FROM inventory_order o JOIN uploads u ON u.id=o.upload_id "
+                "WHERE o.seq > ? AND o.created_clock <= ? "
+                "AND (o.retired_clock IS NULL OR o.retired_clock > ?) "
+                "ORDER BY o.seq LIMIT ?",
+                (handle.cursor, handle.start_clock, handle.start_clock,
+                 limit + 1)).fetchall()
+        finished = len(rows) <= limit
+        if not finished:
+            rows = rows[:limit]
+        if rows:
+            handle.cursor = rows[-1][3]
+            self._inventory_release_reservations()
+        out = tuple((upload_id, size, digest) for upload_id, size, digest, _ in rows)
+        if finished:
+            handle.done = True
+            self._inventory_handle_done(handle)
+        return {"rows": out, "done": finished}
+
+    def start_inventory(self):
+        """Return a paged handle over the artifacts completed right now."""
+        if not self._inventory_enabled:
+            raise UploadError("inventory_disabled")
+        if len(self._inventory_handles) >= MAX_INVENTORY_HANDLES:
+            raise UploadError("inventory_busy")
+        with closing(self._db()) as db:
+            clock = db.execute(
+                "SELECT value FROM inventory_meta WHERE key='next_clock'").fetchone()[0]
+        handle = _InventoryHandle(self, clock - 1)
+        self._inventory_handles.add(handle)
+        return handle
 
     @staticmethod
     def _validate_volume_dirs(volume_dirs):
@@ -650,6 +848,7 @@ class MultipartStore:
             if len(body) != size or hashlib.sha256(body).hexdigest() != expected:
                 raise UploadError("assembled artifact does not match manifest")
             db.execute("UPDATE uploads SET state='complete',result=? WHERE id=?", (body, upload_id))
+            self._inventory_publish(db, [upload_id])
             if source_handoff is not None:
                 self._handoff_capture_parts(db, upload_id)
             db.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
@@ -743,6 +942,7 @@ class MultipartStore:
                     written += len(body)
             if written != expected_size or digest.hexdigest() != expected:
                 raise UploadError("assembled artifact does not match manifest")
+            self._inventory_publish(db, [upload_id])
             if source_handoff is not None:
                 self._handoff_capture_parts(db, upload_id)
             db.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
@@ -836,6 +1036,7 @@ class MultipartStore:
                     written.append(volume_id)
                 db.execute("UPDATE uploads SET state='complete', result=NULL WHERE id=?",
                            (upload_id,))
+                self._inventory_publish(db, [upload_id])
                 db.execute("INSERT INTO protected_artifacts(upload_id, scheme, shard_size) "
                            "VALUES(?, 'xor3', ?)", (upload_id, len(d0)))
                 db.executemany(
@@ -1044,11 +1245,36 @@ class MultipartStore:
             result = source[3]
             if result is None:
                 raise UploadError("no_verified_successor")
-            needed = self._needed_ranges(db, source_id)
-            db.executemany("INSERT INTO retired_payload(source_id,start,stop,body) VALUES(?,?,?,?)",
-                           [(source_id, start, stop, result[start:stop]) for start, stop in needed])
-            db.execute("UPDATE uploads SET retired=1,retired_successor=?,result=NULL WHERE id=?",
-                       (successor_id, source_id))
+            retired_clock = None
+            reserved_here = False
+            if self._inventory_enabled:
+                # Claim one retention slot before changing anything; a refusal
+                # leaves the source fully readable through the old entry point.
+                retired_clock = self._inventory_clock(db)
+                reserved_here = source_id not in self._inventory_reserved
+                self._inventory_reserve(db, source_id, retired_clock)
+            elif self._inventory_active(db):
+                # A legacy instance retiring on an inventory-enabled file still
+                # advances the clock so handles started before this point stop
+                # listing the artifact.  It holds no slots (it has no handles).
+                retired_clock = self._inventory_clock(db)
+            try:
+                needed = self._needed_ranges(db, source_id)
+                db.executemany(
+                    "INSERT INTO retired_payload(source_id,start,stop,body) VALUES(?,?,?,?)",
+                    [(source_id, start, stop, result[start:stop]) for start, stop in needed])
+                db.execute(
+                    "UPDATE uploads SET retired=1,retired_successor=?,result=NULL WHERE id=?",
+                    (successor_id, source_id))
+                if retired_clock is not None:
+                    db.execute("UPDATE inventory_order SET retired_clock=? WHERE upload_id=?",
+                               (retired_clock, source_id))
+            except BaseException:
+                # The transaction rolls back; undo the in-memory reservation so
+                # a failed attempt never consumes a retention slot.
+                if reserved_here:
+                    self._inventory_reserved.pop(source_id, None)
+                raise
             return self._retained_bytes(db, source_id)
 
     def status(self, upload_id):
@@ -1063,6 +1289,41 @@ class MultipartStore:
             result_size = row[2] if not protected else row[3]
             return {"state": row[0], "expected_parts": row[1], "received_parts": tuple(sorted(numbers)),
                     "result_size": result_size}
+
+
+class _InventoryHandle:
+    """A paged view of the artifacts published when ``start_inventory`` ran.
+
+    The handle stores only a position: which inventory entry it last
+    delivered (``cursor``) and the publication clock that bounded the
+    snapshot (``start_clock``).  Each page re-queries SQLite, so no listing
+    is ever copied into memory, and no read transaction is held between
+    pages (WAL checkpointing stays unblocked).
+    """
+
+    __slots__ = ("_store", "start_clock", "cursor", "done", "closed")
+
+    def __init__(self, store, start_clock):
+        self._store = store
+        self.start_clock = start_clock
+        self.cursor = 0
+        self.done = False
+        self.closed = False
+
+    def page(self, limit):
+        if type(limit) is not int or not 1 <= limit <= MAX_INVENTORY_PAGE:
+            raise ValueError("invalid inventory page size")
+        if self.closed:
+            raise UploadError("inventory_closed")
+        if self.done:
+            return {"rows": (), "done": True}
+        return self._store._inventory_page(self, limit)
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self._store._inventory_handle_done(self)
+        return None
 
 
 def _valid_handoff_id(value):
@@ -1643,6 +1904,12 @@ class UploadHandoff:
                             "UPDATE uploads SET state='complete', result=? WHERE id=?",
                             (artifact, upload_id))
                         tdb.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
+                # Only a fully verified batch publishes; the whole batch is
+                # appended in the frozen ``upload_ids`` order.  The writing
+                # connection checks the file's inventory flag itself.
+                completed = [upload_id for upload_id in ids
+                             if meta["ups"][upload_id]["state"] == "complete"]
+                self.target._inventory_publish(tdb, completed)
                 tdb.execute("DELETE FROM handoff_staged WHERE handoff_id=?", (handoff_id,))
                 tdb.execute("UPDATE handoffs SET stage='activated' WHERE handoff_id=?",
                             (handoff_id,))
