@@ -11,8 +11,14 @@ failure-domain volumes.  The artifact bytes then live only in dedicated volume
 directories (XOR-coded shards), while checksums and the current layout stay in
 SQLite, so any single volume can stay offline without blocking verified
 deployment; operators can later rebuild the missing shard on a spare volume.
+
+A batch of ordinary uploads can also be migrated from one local store file to
+another.  ``UploadHandoff`` prepares the target while uploads keep flowing to
+the source, copies confirmed parts in bounded rounds, freezes the source, and
+activates the target so its existing entry points take the batch over.
 """
 import hashlib
+import json
 import os
 import sqlite3
 import tempfile
@@ -30,6 +36,13 @@ MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_SEAL_PARTS = 256
 MAX_SEAL_PART_BYTES = 1 * 1024 * 1024
 _EXPORT_CHUNK = 256 * 1024
+
+# Handoff (whole-batch store migration) limits.
+_MAX_HANDOFF_ID = 128
+_MAX_HANDOFF_UPLOADS = 16
+_MAX_HANDOFF_PARTS = 64
+_MAX_HANDOFF_BYTES = 32 * 1024 * 1024
+_MAX_HANDOFF_STEP = 32 * 1024 * 1024
 
 # Redundant sealing runs on its own, smaller size window.
 REDUNDANT_MIN_BYTES = 64 * 1024
@@ -58,6 +71,7 @@ def _merge(ranges):
 class MultipartStore:
     def __init__(self, path, *, volume_dirs=None):
         self.path = str(path)
+        self._key = os.path.realpath(self.path)
         self.volumes = self._validate_volume_dirs(volume_dirs)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.executescript("""
@@ -97,6 +111,25 @@ class MultipartStore:
                     PRIMARY KEY(upload_id, role)
                 );
                 CREATE INDEX IF NOT EXISTS part_reuse_source ON part_reuse(source_id);
+                CREATE TABLE IF NOT EXISTS handoffs (
+                    handoff_id TEXT PRIMARY KEY,
+                    source_path TEXT NOT NULL, target_path TEXT NOT NULL,
+                    upload_ids TEXT NOT NULL,
+                    stage TEXT NOT NULL CHECK(stage IN ('prepared','frozen','activated','cancelled')),
+                    frozen_meta TEXT
+                );
+                CREATE TABLE IF NOT EXISTS handoff_staged (
+                    handoff_id TEXT NOT NULL,
+                    upload_id TEXT NOT NULL, part_no INTEGER NOT NULL,
+                    length INTEGER NOT NULL, digest TEXT NOT NULL, body BLOB NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN ('open','complete')),
+                    PRIMARY KEY(handoff_id, upload_id, part_no)
+                );
+                CREATE TABLE IF NOT EXISTS handoff_source_parts (
+                    handoff_id TEXT NOT NULL, upload_id TEXT NOT NULL, part_no INTEGER NOT NULL,
+                    length INTEGER NOT NULL, digest TEXT NOT NULL,
+                    PRIMARY KEY(handoff_id, upload_id, part_no)
+                );
                 PRAGMA foreign_keys=ON;
             """)
             columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
@@ -340,6 +373,116 @@ class MultipartStore:
                            [(source_id, start, stop, body) for start, stop, body in kept])
         return sum(len(body) for _, _, body in kept)
 
+    # -- handoff bookkeeping ----------------------------------------------
+    @staticmethod
+    def _upload_profile(db, upload_id):
+        """Return (received_bytes, distinct_parts, part_numbers, largest_part)."""
+        ordinary = db.execute(
+            "SELECT part_no, LENGTH(body) FROM parts WHERE upload_id=?",
+            (upload_id,)).fetchall()
+        reused = db.execute(
+            "SELECT part_no, stop - start FROM part_reuse WHERE upload_id=?",
+            (upload_id,)).fetchall()
+        numbers = {row[0] for row in ordinary} | {row[0] for row in reused}
+        sizes = [row[1] for row in ordinary] + [row[1] for row in reused]
+        return sum(sizes), len(numbers), numbers, (max(sizes) if sizes else 0)
+
+    def _handoff_records_for(self, db, upload_id):
+        """Locate the latest handoff selecting ``upload_id`` at this store.
+
+        The most recent record wins: finished batches leave their source
+        frozen, but the activated target must be free to accept the batch
+        through its ordinary entry points, and a later batch may migrate the
+        same id again.  Prepare rejects overlapping live batches, so the first
+        match in insertion order is authoritative.
+        """
+        rows = db.execute(
+            "SELECT handoff_id, source_path, target_path, upload_ids, stage "
+            "FROM handoffs WHERE stage IN ('prepared','frozen','activated') "
+            "ORDER BY rowid DESC").fetchall()
+        for row in rows:
+            if upload_id not in json.loads(row[3]):
+                continue
+            if row[1] == self._key:
+                return "source", row
+            if row[2] == self._key:
+                return "target", row
+        return None, None
+
+    def _handoff_guard_write(self, db, upload_id):
+        """Reject begin/put_part/complete/seal according to the handoff phase.
+
+        Returns ``"prepared"`` when this store is a still-writable source, so
+        the caller can additionally apply the handoff size window.
+        """
+        role, row = self._handoff_records_for(db, upload_id)
+        if row is None:
+            return None
+        if role == "target":
+            if row[4] == "activated":
+                return None
+            raise UploadError("handoff_reserved")
+        if row[4] == "prepared":
+            return "prepared"
+        raise UploadError("handoff_frozen")
+
+    def _handoff_guard_modify(self, db, upload_id):
+        """Reject reuse registration, redundant sealing and retirement.
+
+        These are the changes a batch does not carry, so on a selected source
+        they are refused while prepared and once frozen.
+        """
+        role, row = self._handoff_records_for(db, upload_id)
+        if row is None:
+            return
+        if role == "target":
+            if row[4] == "activated":
+                return
+            raise UploadError("handoff_reserved")
+        if row[4] == "prepared":
+            raise UploadError("handoff_unsupported")
+        raise UploadError("handoff_frozen")
+
+    def _handoff_capture_parts(self, db, upload_id):
+        """Persist current part identities before a completion clears them."""
+        rows = db.execute(
+            "SELECT handoff_id, source_path, upload_ids FROM handoffs "
+            "WHERE stage IN ('prepared','frozen')").fetchall()
+        for handoff_id, source_path, ids_json in rows:
+            if source_path != self._key or upload_id not in json.loads(ids_json):
+                continue
+            parts = db.execute(
+                "SELECT part_no, LENGTH(body), digest FROM parts WHERE upload_id=?",
+                (upload_id,)).fetchall()
+            db.execute("DELETE FROM handoff_source_parts WHERE handoff_id=? AND upload_id=?",
+                       (handoff_id, upload_id))
+            db.executemany(
+                "INSERT INTO handoff_source_parts(handoff_id,upload_id,part_no,length,digest) "
+                "VALUES(?,?,?,?,?)",
+                [(handoff_id, upload_id, no, length, digest)
+                 for no, length, digest in parts])
+
+    def _handoff_row_for_source(self, db, upload_id):
+        """The prepared handoff of which this store is the writable source."""
+        rows = db.execute(
+            "SELECT handoff_id, source_path, target_path, upload_ids, stage, frozen_meta "
+            "FROM handoffs WHERE stage='prepared' AND source_path=?", (self._key,)).fetchall()
+        for row in rows:
+            if upload_id in json.loads(row[3]):
+                return row
+        return None
+
+    def _handoff_size_allows_new_part(self, db, handoff_row, upload_id, part_len):
+        if part_len > MAX_SEAL_PART_BYTES:
+            return False
+        _, count, _, _ = self._upload_profile(db, upload_id)
+        if count + 1 > _MAX_HANDOFF_PARTS:
+            return False
+        aggregate = part_len
+        for uid in json.loads(handoff_row[3]):
+            aggregate += self._upload_profile(db, uid)[0]
+        return aggregate <= _MAX_HANDOFF_BYTES
+
     # -- upload API -------------------------------------------------------
     def begin(self, upload_id, part_count, total_size, sha256):
         if (not isinstance(upload_id, str) or not upload_id or not _valid_sha(sha256) or
@@ -347,6 +490,8 @@ class MultipartStore:
                 type(total_size) is not int or total_size < 0):
             raise ValueError("invalid upload manifest")
         with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            handoff_state = self._handoff_guard_write(db, upload_id)
             old = db.execute("SELECT expected_parts, expected_size, expected_sha, retired "
                              "FROM uploads WHERE id=?", (upload_id,)).fetchone()
             manifest = (part_count, total_size, sha256)
@@ -355,6 +500,12 @@ class MultipartStore:
                     raise UploadError("source_retired")
                 if old[:3] != manifest:
                     raise UploadError("upload id already belongs to another manifest")
+                if handoff_state == "prepared":
+                    profile = self._upload_profile(db, upload_id)
+                    if (profile[0] > _MAX_HANDOFF_BYTES or
+                            profile[3] > MAX_SEAL_PART_BYTES or
+                            part_count > _MAX_HANDOFF_PARTS):
+                        raise UploadError("handoff_unsupported")
                 return
             db.execute("INSERT INTO uploads(id,state,expected_parts,expected_size,expected_sha) "
                        "VALUES(?, 'open', ?, ?, ?)", (upload_id, *manifest))
@@ -366,9 +517,14 @@ class MultipartStore:
         if digest != actual:
             raise UploadError("part digest mismatch")
         with closing(self._db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            handoff_guard = self._handoff_guard_write(db, upload_id)
             row = db.execute("SELECT state, expected_parts FROM uploads WHERE id=?", (upload_id,)).fetchone()
             if row is None or row[0] != "open":
                 raise UploadError("upload is missing or closed")
+            handoff_row = None
+            if handoff_guard == "prepared":
+                handoff_row = self._handoff_row_for_source(db, upload_id)
             if part_no > row[1]:
                 raise UploadError("part number outside manifest")
             old = db.execute("SELECT digest, body FROM parts WHERE upload_id=? AND part_no=?",
@@ -385,6 +541,9 @@ class MultipartStore:
                 if reused[0] != actual:
                     raise UploadError("part number already has different content")
                 return "duplicate"
+            if handoff_row is not None and not self._handoff_size_allows_new_part(
+                    db, handoff_row, upload_id, len(body)):
+                raise UploadError("handoff_unsupported")
             db.execute("INSERT INTO parts VALUES(?,?,?,?)", (upload_id, part_no, actual, body))
             return "stored"
 
@@ -417,6 +576,7 @@ class MultipartStore:
             parsed.append((part_no, source_id, start, stop, digest))
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._handoff_guard_modify(db, upload_id)
             row = db.execute("SELECT state, expected_parts FROM uploads WHERE id=?", (upload_id,)).fetchone()
             if row is None or row[0] != "open":
                 raise UploadError("upload is missing or closed")
@@ -460,6 +620,7 @@ class MultipartStore:
     def complete(self, upload_id):
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._handoff_guard_write(db, upload_id)
             row = db.execute("SELECT state, expected_parts, expected_size, expected_sha, result, retired "
                              "FROM uploads WHERE id=?", (upload_id,)).fetchone()
             if row is None:
@@ -467,6 +628,7 @@ class MultipartStore:
             state, count, size, expected, result, retired = row
             if retired:
                 raise UploadError("source_retired")
+            source_handoff = self._handoff_row_for_source(db, upload_id)
             if state == "complete":
                 if result is not None:
                     return result
@@ -488,6 +650,8 @@ class MultipartStore:
             if len(body) != size or hashlib.sha256(body).hexdigest() != expected:
                 raise UploadError("assembled artifact does not match manifest")
             db.execute("UPDATE uploads SET state='complete',result=? WHERE id=?", (body, upload_id))
+            if source_handoff is not None:
+                self._handoff_capture_parts(db, upload_id)
             db.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
             db.execute("DELETE FROM part_reuse WHERE upload_id=?", (upload_id,))
             for source_id in sources:
@@ -526,7 +690,9 @@ class MultipartStore:
         self._check_external_id(upload_id)
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._handoff_guard_write(db, upload_id)
             state, retired, rowid = self._seal_header(db, upload_id)
+            source_handoff = self._handoff_row_for_source(db, upload_id)
             if state == "complete":
                 if self._protected_row(db, upload_id) is not None:
                     # A redundant artifact never carries a SQLite result BLOB;
@@ -577,6 +743,8 @@ class MultipartStore:
                     written += len(body)
             if written != expected_size or digest.hexdigest() != expected:
                 raise UploadError("assembled artifact does not match manifest")
+            if source_handoff is not None:
+                self._handoff_capture_parts(db, upload_id)
             db.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
             return written
 
@@ -636,6 +804,7 @@ class MultipartStore:
         domain_ids = self._check_domain_set(domains)
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._handoff_guard_modify(db, upload_id)
             state, retired, _ = self._seal_header(db, upload_id)
             if state == "complete":
                 protected = self._protected_row(db, upload_id)
@@ -850,6 +1019,7 @@ class MultipartStore:
             raise ValueError("invalid upload id")
         with closing(self._db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            self._handoff_guard_modify(db, source_id)
             source = db.execute("SELECT state,retired,retired_successor,result FROM uploads WHERE id=?",
                                 (source_id,)).fetchone()
             if source is None or source[0] != "complete":
@@ -893,3 +1063,605 @@ class MultipartStore:
             result_size = row[2] if not protected else row[3]
             return {"state": row[0], "expected_parts": row[1], "received_parts": tuple(sorted(numbers)),
                     "result_size": result_size}
+
+
+def _valid_handoff_id(value):
+    return isinstance(value, str) and 0 < len(value) <= _MAX_HANDOFF_ID
+
+
+def _parse_upload_ids(upload_ids):
+    if isinstance(upload_ids, (str, bytes, bytearray)):
+        raise ValueError("invalid upload id batch")
+    try:
+        ids = list(upload_ids)
+    except TypeError:
+        raise ValueError("invalid upload id batch")
+    if not 1 <= len(ids) <= _MAX_HANDOFF_UPLOADS:
+        raise ValueError("invalid upload id batch")
+    if any(not _valid_handoff_id(upload_id) for upload_id in ids):
+        raise ValueError("invalid upload id batch")
+    if len(set(ids)) != len(ids):
+        raise ValueError("invalid upload id batch")
+    return ids
+
+
+def _check_step_budget(max_bytes):
+    if type(max_bytes) is not int or max_bytes < 1 or max_bytes > _MAX_HANDOFF_STEP:
+        raise ValueError("invalid byte budget")
+    return max_bytes
+
+
+class UploadHandoff:
+    """Whole-batch migration of selected uploads between two local stores.
+
+    ``source`` and ``target`` are :class:`MultipartStore` instances over two
+    different files on this machine.  A handoff is prepared while uploaders
+    keep writing to the source, copied in bounded rounds, frozen once the
+    source stops accepting changes, and finally activated so the target store
+    becomes the sole intake point for the batch.  All phase and copy
+    bookkeeping is persisted in both SQLite files, so each step may run from a
+    freshly opened process.
+    """
+
+    def __init__(self, source, target):
+        if not isinstance(source, MultipartStore) or not isinstance(target, MultipartStore):
+            raise ValueError("handoff endpoints must be stores")
+        try:
+            same = os.path.samefile(source.path, target.path)
+        except OSError:
+            same = source._key == target._key
+        if same:
+            raise ValueError("handoff endpoints must be different files")
+        self.source = source
+        self.target = target
+
+    # -- endpoint helpers -------------------------------------------------
+    @staticmethod
+    def _row(db, handoff_id):
+        return db.execute(
+            "SELECT upload_ids, stage, frozen_meta FROM handoffs WHERE handoff_id=?",
+            (handoff_id,)).fetchone()
+
+    def _rows(self, handoff_id):
+        with closing(self.source._db()) as sdb, closing(self.target._db()) as tdb:
+            return self._row(sdb, handoff_id), self._row(tdb, handoff_id)
+
+    def _require(self, handoff_id):
+        with closing(self.source._db()) as sdb, closing(self.target._db()) as tdb:
+            srow = self._row(sdb, handoff_id)
+            trow = self._row(tdb, handoff_id)
+            if srow is None and trow is None:
+                raise UploadError("handoff_unknown")
+            if srow is None or trow is None:
+                # A crash between the two writes of one phase: the other end
+                # carries the authoritative path pair and stage.  Finish the
+                # missing record rather than resuming writes on both ends.
+                present = srow if srow is not None else trow
+                db = tdb if srow is not None else sdb
+                paths = (sdb if srow is not None else tdb).execute(
+                    "SELECT source_path, target_path, upload_ids FROM handoffs "
+                    "WHERE handoff_id=?", (handoff_id,)).fetchone()
+                if paths != (self.source._key, self.target._key,
+                             json.dumps(json.loads(present[0]))):
+                    raise UploadError("handoff_conflict")
+                if present[1] in ("cancelled", "activated"):
+                    # Finished batches block nothing; just mirror the phase.
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute(
+                        "INSERT INTO handoffs(handoff_id, source_path, target_path, "
+                        "upload_ids, stage, frozen_meta) VALUES(?,?,?,?,?,?) "
+                        "ON CONFLICT(handoff_id) DO UPDATE SET stage=excluded.stage, "
+                        "frozen_meta=excluded.frozen_meta",
+                        (handoff_id, self.source._key, self.target._key,
+                         json.dumps(json.loads(present[0])), present[1], present[2]))
+                    db.commit()
+                else:
+                    db.execute("BEGIN IMMEDIATE")
+                    self._insert(db, handoff_id, self.source._key, self.target._key,
+                                 json.loads(present[0]), present[1], present[2])
+                    db.commit()
+                srow = self._row(sdb, handoff_id)
+                trow = self._row(tdb, handoff_id)
+            if json.loads(srow[0]) != json.loads(trow[0]):
+                raise UploadError("handoff_conflict")
+            # Reconcile a crash between the two per-store phase updates.  The
+            # source is authoritative for freezing; activation is committed
+            # on the target first, so a still-frozen source is completed
+            # from there.
+            if srow[1] == "frozen" and trow[1] == "prepared" and srow[2] is not None:
+                tdb.execute("BEGIN IMMEDIATE")
+                tdb.execute(
+                    "UPDATE handoffs SET stage='frozen', frozen_meta=? "
+                    "WHERE handoff_id=? AND stage='prepared'", (srow[2], handoff_id))
+                tdb.commit()
+                trow = (trow[0], "frozen", srow[2])
+            elif srow[1] == "frozen" and trow[1] == "activated":
+                # Target already took over; finish recording it on the source.
+                sdb.execute("BEGIN IMMEDIATE")
+                sdb.execute(
+                    "UPDATE handoffs SET stage='activated' "
+                    "WHERE handoff_id=? AND stage='frozen'", (handoff_id,))
+                sdb.commit()
+                srow = (srow[0], "activated", srow[2])
+            elif srow[1] == "prepared" and trow[1] == "cancelled":
+                sdb.execute("BEGIN IMMEDIATE")
+                sdb.execute(
+                    "UPDATE handoffs SET stage='cancelled' "
+                    "WHERE handoff_id=? AND stage='prepared'", (handoff_id,))
+                sdb.commit()
+                srow = (srow[0], "cancelled", srow[2])
+            if srow[1] != trow[1]:
+                raise UploadError("handoff_conflict")
+            return srow, trow
+
+    @staticmethod
+    def _insert(db, handoff_id, source_key, target_key, ids, stage, meta=None):
+        db.execute(
+            "INSERT INTO handoffs(handoff_id, source_path, target_path, upload_ids, stage, frozen_meta) "
+            "VALUES(?,?,?,?,?,?)",
+            (handoff_id, source_key, target_key, json.dumps(ids), stage, meta))
+
+    def _add_batch_refs(self, db, handoff_id, ids):
+        self._insert(db, handoff_id, self.source._key, self.target._key, ids, "prepared")
+
+    def _conflict_with_other_batches(self, db, handoff_id, ids):
+        for other_id, other_ids in db.execute(
+                "SELECT handoff_id, upload_ids FROM handoffs "
+                "WHERE handoff_id<>? AND stage IN ('prepared','frozen')",
+                (handoff_id,)).fetchall():
+            if set(ids) & set(json.loads(other_ids)):
+                raise UploadError("handoff_conflict")
+
+    # -- prepare ----------------------------------------------------------
+    def _validate_selected(self, sdb, tdb, ids):
+        for upload_id in ids:
+            srow = sdb.execute(
+                "SELECT state, expected_parts, expected_size, expected_sha FROM uploads "
+                "WHERE id=?", (upload_id,)).fetchone()
+            if srow is None or srow[0] != "open":
+                raise UploadError("handoff_unsupported")
+            if srow[1] > _MAX_HANDOFF_PARTS or srow[2] > _MAX_HANDOFF_BYTES:
+                raise UploadError("handoff_unsupported")
+            if sdb.execute("SELECT 1 FROM part_reuse WHERE upload_id=? LIMIT 1",
+                           (upload_id,)).fetchone() is not None:
+                raise UploadError("handoff_unsupported")
+            count, total, largest = sdb.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), COALESCE(MAX(LENGTH(body)),0) "
+                "FROM parts WHERE upload_id=?", (upload_id,)).fetchone()
+            if (count > _MAX_HANDOFF_PARTS or total > _MAX_HANDOFF_BYTES or
+                    largest > MAX_SEAL_PART_BYTES):
+                raise UploadError("handoff_unsupported")
+            trow = tdb.execute(
+                "SELECT state, expected_parts, expected_size, expected_sha, retired "
+                "FROM uploads WHERE id=?", (upload_id,)).fetchone()
+            if trow is None:
+                continue
+            if trow[0] != "open" or trow[4] or trow[1:4] != srow[1:4]:
+                raise UploadError("handoff_unsupported")
+            if tdb.execute("SELECT 1 FROM part_reuse WHERE upload_id=? LIMIT 1",
+                           (upload_id,)).fetchone() is not None:
+                raise UploadError("handoff_unsupported")
+            count, total, largest = tdb.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), COALESCE(MAX(LENGTH(body)),0) "
+                "FROM parts WHERE upload_id=?", (upload_id,)).fetchone()
+            if (count > _MAX_HANDOFF_PARTS or total > _MAX_HANDOFF_BYTES or
+                    largest > MAX_SEAL_PART_BYTES):
+                raise UploadError("handoff_unsupported")
+        for db in (sdb, tdb):
+            received = 0
+            manifests = 0
+            for upload_id in ids:
+                received += db.execute(
+                    "SELECT COALESCE(SUM(LENGTH(body)),0) FROM parts WHERE upload_id=?",
+                    (upload_id,)).fetchone()[0]
+                manifest = db.execute(
+                    "SELECT expected_size FROM uploads WHERE id=?",
+                    (upload_id,)).fetchone()
+                if manifest is not None:
+                    manifests += manifest[0]
+            if received > _MAX_HANDOFF_BYTES or manifests > _MAX_HANDOFF_BYTES:
+                raise UploadError("handoff_unsupported")
+
+    def prepare(self, handoff_id, upload_ids):
+        if not _valid_handoff_id(handoff_id):
+            raise ValueError("invalid handoff id")
+        ids = _parse_upload_ids(upload_ids)
+        with closing(self.source._db()) as sdb, closing(self.target._db()) as tdb:
+            srow = self._row(sdb, handoff_id)
+            trow = self._row(tdb, handoff_id)
+            if srow is not None or trow is not None:
+                if srow is not None and trow is not None:
+                    if json.loads(srow[0]) != ids or json.loads(trow[0]) != ids:
+                        raise UploadError("handoff_conflict")
+                    for db in (sdb, tdb):
+                        paths = db.execute(
+                            "SELECT source_path, target_path FROM handoffs "
+                            "WHERE handoff_id=?", (handoff_id,)).fetchone()
+                        if paths != (self.source._key, self.target._key):
+                            raise UploadError("handoff_conflict")
+                    if srow[1] == "cancelled" or trow[1] == "cancelled":
+                        raise UploadError("handoff_conflict")
+                    if srow[1] == trow[1] and srow[2] == trow[2]:
+                        return
+                    # A crash between the two per-store updates is completed
+                    # here; any genuinely inconsistent state is a conflict.
+                    self._require(handoff_id)
+                    return
+                # Only one end recorded the batch: finish the other record.
+                present = srow if srow is not None else trow
+                if json.loads(present[0]) != ids or present[1] == "cancelled":
+                    raise UploadError("handoff_conflict")
+                recorded = (sdb if srow is not None else tdb).execute(
+                    "SELECT source_path, target_path FROM handoffs WHERE handoff_id=?",
+                    (handoff_id,)).fetchone()
+                if recorded != (self.source._key, self.target._key):
+                    raise UploadError("handoff_conflict")
+                self._require(handoff_id)
+                return
+            self._conflict_with_other_batches(sdb, handoff_id, ids)
+            self._conflict_with_other_batches(tdb, handoff_id, ids)
+            self._validate_selected(sdb, tdb, ids)
+            # Reserve on the target first: a crash before the source record
+            # leaves the target reserved, never both ends writable.
+            tdb.execute("BEGIN IMMEDIATE")
+            self._add_batch_refs(tdb, handoff_id, ids)
+            tdb.commit()
+            sdb.execute("BEGIN IMMEDIATE")
+            self._add_batch_refs(sdb, handoff_id, ids)
+            sdb.commit()
+
+    # -- source view ------------------------------------------------------
+    @staticmethod
+    def _source_parts(db, handoff_id, upload_id):
+        rows = db.execute(
+            "SELECT part_no, LENGTH(body), digest FROM parts WHERE upload_id=? ORDER BY part_no",
+            (upload_id,)).fetchall()
+        if rows:
+            return {no: (length, digest) for no, length, digest in rows}
+        snapshot = db.execute(
+            "SELECT part_no, length, digest FROM handoff_source_parts "
+            "WHERE handoff_id=? AND upload_id=?", (handoff_id, upload_id)).fetchall()
+        return {no: (length, digest) for no, length, digest in snapshot}
+
+    @staticmethod
+    def _source_state(db, handoff_id, upload_id):
+        row = db.execute("SELECT state FROM uploads WHERE id=?", (upload_id,)).fetchone()
+        if row is not None:
+            return row[0]
+        frozen = db.execute(
+            "SELECT frozen_meta FROM handoffs WHERE handoff_id=?", (handoff_id,)).fetchone()
+        if frozen is None or frozen[0] is None:
+            return "open"
+        entry = json.loads(frozen[0]).get("ups", {}).get(upload_id)
+        return entry["state"] if entry else "open"
+
+    def _read_source_part(self, sdb, handoff_id, upload_id, part_no, length, digest):
+        row = sdb.execute(
+            "SELECT body FROM parts WHERE upload_id=? AND part_no=?",
+            (upload_id, part_no)).fetchone()
+        body = row[0] if row is not None else None
+        if body is None:
+            result = sdb.execute(
+                "SELECT typeof(result), rowid FROM uploads WHERE id=?",
+                (upload_id,)).fetchone()
+            if result is not None and result[0] != "null":
+                offset = 0
+                for no, part_length in sdb.execute(
+                        "SELECT part_no, length FROM handoff_source_parts "
+                        "WHERE handoff_id=? AND upload_id=? ORDER BY part_no",
+                        (handoff_id, upload_id)).fetchall():
+                    if no == part_no:
+                        break
+                    offset += part_length
+                with sdb.blobopen("uploads", "result", result[1], readonly=True) as blob:
+                    blob.seek(offset)
+                    body = blob.read(length)
+        if body is None or len(body) != length or hashlib.sha256(body).hexdigest() != digest:
+            raise UploadError("handoff_integrity")
+        return body
+
+    # -- copy -------------------------------------------------------------
+    def copy_step(self, handoff_id, max_bytes):
+        if not _valid_handoff_id(handoff_id):
+            raise ValueError("invalid handoff id")
+        budget = _check_step_budget(max_bytes)
+        srow, _trow = self._require(handoff_id)
+        stage = srow[1]
+        if stage == "cancelled":
+            raise UploadError("handoff_conflict")
+        if stage == "activated":
+            return {"copied_bytes": 0, "parts": []}
+        ids = json.loads(srow[0])
+        # Frozen sources are read through a single snapshot so "available now"
+        # and "read below" cannot disagree.
+        frozen = stage == "frozen"
+        sdb = self.source._db()
+        tdb = self.target._db()
+        try:
+            if frozen:
+                sdb.execute("BEGIN")
+            local = {}
+            for upload_id in ids:
+                for no, length, digest in tdb.execute(
+                        "SELECT part_no, LENGTH(body), digest FROM parts WHERE upload_id=?",
+                        (upload_id,)).fetchall():
+                    local[(upload_id, no)] = (length, digest)
+            staged = {(u, n): (length, digest) for u, n, length, digest in tdb.execute(
+                "SELECT upload_id, part_no, length, digest FROM handoff_staged "
+                "WHERE handoff_id=?", (handoff_id,)).fetchall()}
+            work = []
+            for upload_id in ids:
+                for part_no, (length, digest) in self._source_parts(
+                        sdb, handoff_id, upload_id).items():
+                    if (upload_id, part_no) in local:
+                        if local[(upload_id, part_no)] != (length, digest):
+                            raise UploadError("handoff_conflict")
+                        continue
+                    if (upload_id, part_no) in staged:
+                        if staged[(upload_id, part_no)] != (length, digest):
+                            raise UploadError("handoff_conflict")
+                        continue
+                    work.append((upload_id, part_no, length, digest))
+            work.sort(key=lambda item: (ids.index(item[0]), item[1]))
+            # Try the candidates in order, skipping parts that do not fit the
+            # remaining budget, and confirm everything copied in this round.
+            tdb.execute("BEGIN IMMEDIATE")
+            copied = 0
+            done = []
+            try:
+                for upload_id, part_no, length, digest in work:
+                    if copied + length > budget:
+                        continue
+                    body = self._read_source_part(sdb, handoff_id, upload_id,
+                                                  part_no, length, digest)
+                    tdb.execute(
+                        "INSERT INTO handoff_staged"
+                        "(handoff_id, upload_id, part_no, length, digest, body, state) "
+                        "VALUES(?,?,?,?,?,?,?)",
+                        (handoff_id, upload_id, part_no, length, digest, body,
+                         self._source_state(sdb, handoff_id, upload_id)))
+                    copied += len(body)
+                    done.append((upload_id, part_no))
+                tdb.commit()
+            except BaseException:
+                tdb.rollback()
+                raise
+        finally:
+            if frozen:
+                sdb.rollback()
+            sdb.close()
+            tdb.close()
+        return {"copied_bytes": copied, "parts": done}
+
+    # -- freeze -----------------------------------------------------------
+    def freeze(self, handoff_id):
+        if not _valid_handoff_id(handoff_id):
+            raise ValueError("invalid handoff id")
+        srow, trow = self._require(handoff_id)
+        if srow[1] in ("frozen", "activated"):
+            return
+        if srow[1] == "cancelled":
+            raise UploadError("handoff_conflict")
+        ids = json.loads(srow[0])
+        with closing(self.source._db()) as sdb, closing(self.target._db()) as tdb:
+            sdb.execute("BEGIN IMMEDIATE")
+            try:
+                current = self._row(sdb, handoff_id)
+                if current is None or current[1] != "prepared":
+                    sdb.rollback()
+                    if current is not None and current[1] in ("frozen", "activated"):
+                        return
+                    raise UploadError("handoff_conflict")
+                meta = {"ups": {}}
+                for upload_id in ids:
+                    manifest = sdb.execute(
+                        "SELECT state, expected_parts, expected_size, expected_sha FROM uploads "
+                        "WHERE id=?", (upload_id,)).fetchone()
+                    if manifest is None:
+                        raise UploadError("handoff_unsupported")
+                    parts = self._source_parts(sdb, handoff_id, upload_id)
+                    meta["ups"][upload_id] = {
+                        "state": manifest[0],
+                        "manifest": list(manifest[1:]),
+                        "parts": {str(no): [length, digest]
+                                  for no, (length, digest) in parts.items()},
+                    }
+                # Target conflicts must be found before the source freezes.
+                for upload_id in ids:
+                    for no_str, identity in meta["ups"][upload_id]["parts"].items():
+                        existing = tdb.execute(
+                            "SELECT LENGTH(body), digest FROM parts "
+                            "WHERE upload_id=? AND part_no=?", (upload_id, int(no_str))).fetchone()
+                        if existing is not None and list(existing) != identity:
+                            raise UploadError("handoff_conflict")
+                # Freezing the source is the decisive step; the target's
+                # reservation is recorded afterwards and reconciled by
+                # ``_require`` if the process dies in between.
+                sdb.execute(
+                    "UPDATE handoffs SET stage='frozen', frozen_meta=? WHERE handoff_id=?",
+                    (json.dumps(meta), handoff_id))
+                sdb.commit()
+            except BaseException:
+                sdb.rollback()
+                raise
+        with closing(self.target._db()) as tdb:
+            tdb.execute("BEGIN IMMEDIATE")
+            try:
+                trow = self._row(tdb, handoff_id)
+                if trow is None:
+                    raise UploadError("handoff_unknown")
+                if trow[1] == "prepared":
+                    tdb.execute(
+                        "UPDATE handoffs SET stage='frozen', frozen_meta=? "
+                        "WHERE handoff_id=? AND stage='prepared'",
+                        (json.dumps(meta), handoff_id))
+                tdb.commit()
+            except BaseException:
+                tdb.rollback()
+                raise
+
+    # -- cancel -----------------------------------------------------------
+    def cancel(self, handoff_id):
+        if not _valid_handoff_id(handoff_id):
+            raise ValueError("invalid handoff id")
+        srow, trow = self._rows(handoff_id)
+        if srow is None or trow is None:
+            raise UploadError("handoff_unknown")
+        if json.loads(srow[0]) != json.loads(trow[0]):
+            raise UploadError("handoff_conflict")
+        if srow[1] == "cancelled" and trow[1] == "cancelled":
+            return
+        if srow[1] in ("frozen", "activated") or trow[1] in ("frozen", "activated"):
+            raise UploadError("handoff_conflict")
+        if srow[1] == "cancelled":
+            # Crash after the source update: finish releasing the target.
+            with closing(self.target._db()) as tdb:
+                tdb.execute("BEGIN IMMEDIATE")
+                tdb.execute("UPDATE handoffs SET stage='cancelled' WHERE handoff_id=?",
+                            (handoff_id,))
+                tdb.execute("DELETE FROM handoff_staged WHERE handoff_id=?", (handoff_id,))
+                tdb.commit()
+            return
+        # The source is released first: a crash before the target update
+        # leaves only the source writable (the target stays reserved), never
+        # both accepting the batch at once.  The replay finishes the release.
+        with closing(self.source._db()) as sdb:
+            sdb.execute("BEGIN IMMEDIATE")
+            sdb.execute("UPDATE handoffs SET stage='cancelled' WHERE handoff_id=?", (handoff_id,))
+            sdb.commit()
+        with closing(self.target._db()) as tdb:
+            tdb.execute("BEGIN IMMEDIATE")
+            tdb.execute("UPDATE handoffs SET stage='cancelled' WHERE handoff_id=?", (handoff_id,))
+            tdb.execute("DELETE FROM handoff_staged WHERE handoff_id=?", (handoff_id,))
+            tdb.commit()
+
+    # -- activate ---------------------------------------------------------
+    def _merged_parts(self, tdb, handoff_id, upload_id, entry):
+        merged = {}
+        for no, length, digest in tdb.execute(
+                "SELECT part_no, LENGTH(body), digest FROM parts WHERE upload_id=?",
+                (upload_id,)).fetchall():
+            merged[no] = (length, digest)
+        for no_str, (length, digest) in entry["parts"].items():
+            no = int(no_str)
+            if no in merged and merged[no] != (length, digest):
+                raise UploadError("handoff_conflict")
+            merged.setdefault(no, (length, digest))
+        return merged
+
+    def activate(self, handoff_id):
+        if not _valid_handoff_id(handoff_id):
+            raise ValueError("invalid handoff id")
+        srow, trow = self._rows(handoff_id)
+        if srow is None or trow is None:
+            raise UploadError("handoff_unknown")
+        ids = json.loads(srow[0])
+        if json.loads(trow[0]) != ids:
+            raise UploadError("handoff_conflict")
+        if srow[1] == "cancelled" or trow[1] == "cancelled":
+            raise UploadError("handoff_conflict")
+        if trow[1] == "activated":
+            self._require(handoff_id)   # finish any interrupted source update
+            return
+        if srow[1] != "frozen":
+            raise UploadError("handoff_not_frozen")
+        if trow[1] == "prepared":
+            # A crash between the two freeze updates: reconcile and retry.
+            srow, trow = self._require(handoff_id)
+        if trow[1] != "frozen":
+            raise UploadError("handoff_pending")
+        meta = json.loads(srow[2]) if srow[2] else None
+        if meta is None:
+            raise UploadError("handoff_conflict")
+        with closing(self.target._db()) as tdb:
+            staged = {(u, n): (length, digest) for u, n, length, digest in tdb.execute(
+                "SELECT upload_id, part_no, length, digest FROM handoff_staged "
+                "WHERE handoff_id=?", (handoff_id,)).fetchall()}
+            local = {}
+            for upload_id in ids:
+                for no, length, digest in tdb.execute(
+                        "SELECT part_no, LENGTH(body), digest FROM parts WHERE upload_id=?",
+                        (upload_id,)).fetchall():
+                    local[(upload_id, no)] = (length, digest)
+            for upload_id in ids:
+                for no_str, (length, digest) in meta["ups"][upload_id]["parts"].items():
+                    no = int(no_str)
+                    if (upload_id, no) in local:
+                        if local[(upload_id, no)] != (length, digest):
+                            raise UploadError("handoff_conflict")
+                        continue
+                    if staged.get((upload_id, no)) == (length, digest):
+                        continue
+                    raise UploadError("handoff_pending")
+            tdb.execute("BEGIN IMMEDIATE")
+            try:
+                current = self._row(tdb, handoff_id)
+                if current is None or current[1] != "frozen":
+                    raise UploadError("handoff_conflict")
+                for upload_id in ids:
+                    entry = meta["ups"][upload_id]
+                    count, size, expected = entry["manifest"]
+                    merged = self._merged_parts(tdb, handoff_id, upload_id, entry)
+                    row = tdb.execute(
+                        "SELECT state, expected_parts, expected_size, expected_sha "
+                        "FROM uploads WHERE id=?", (upload_id,)).fetchone()
+                    if row is None:
+                        tdb.execute(
+                            "INSERT INTO uploads(id, state, expected_parts, expected_size, expected_sha) "
+                            "VALUES(?, 'open', ?, ?, ?)", (upload_id, count, size, expected))
+                    elif row[1:] != (count, size, expected):
+                        raise UploadError("handoff_conflict")
+                    for no, (length, digest) in merged.items():
+                        if tdb.execute("SELECT 1 FROM parts WHERE upload_id=? AND part_no=?",
+                                       (upload_id, no)).fetchone() is not None:
+                            continue
+                        staged_row = tdb.execute(
+                            "SELECT body FROM handoff_staged "
+                            "WHERE handoff_id=? AND upload_id=? AND part_no=?",
+                            (handoff_id, upload_id, no)).fetchone()
+                        if staged_row is None:
+                            raise UploadError("handoff_pending")
+                        body = staged_row[0]
+                        if body is None or len(body) != length or \
+                                hashlib.sha256(body).hexdigest() != digest:
+                            raise UploadError("handoff_integrity")
+                        tdb.execute("INSERT INTO parts VALUES(?,?,?,?)",
+                                    (upload_id, no, digest, body))
+                    if entry["state"] == "complete":
+                        numbers = sorted(r[0] for r in tdb.execute(
+                            "SELECT part_no FROM parts WHERE upload_id=?", (upload_id,)))
+                        if numbers != list(range(1, count + 1)):
+                            raise UploadError("handoff_integrity")
+                        bodies = [tdb.execute(
+                            "SELECT body FROM parts WHERE upload_id=? AND part_no=?",
+                            (upload_id, no)).fetchone()[0] for no in range(1, count + 1)]
+                        artifact = b"".join(bodies)
+                        if len(artifact) != size or \
+                                hashlib.sha256(artifact).hexdigest() != expected:
+                            raise UploadError("handoff_integrity")
+                        tdb.execute(
+                            "UPDATE uploads SET state='complete', result=? WHERE id=?",
+                            (artifact, upload_id))
+                        tdb.execute("DELETE FROM parts WHERE upload_id=?", (upload_id,))
+                tdb.execute("DELETE FROM handoff_staged WHERE handoff_id=?", (handoff_id,))
+                tdb.execute("UPDATE handoffs SET stage='activated' WHERE handoff_id=?",
+                            (handoff_id,))
+                tdb.commit()
+            except BaseException:
+                tdb.rollback()
+                raise
+        self._mark_activated(handoff_id)
+
+    def _mark_activated(self, handoff_id):
+        """Record the target's takeover on the source (source stays frozen)."""
+        try:
+            with closing(self.source._db()) as sdb:
+                sdb.execute("BEGIN IMMEDIATE")
+                sdb.execute(
+                    "UPDATE handoffs SET stage='activated' "
+                    "WHERE handoff_id=? AND stage IN ('prepared','frozen')", (handoff_id,))
+                sdb.commit()
+        except sqlite3.Error:
+            # The takeover is already durable on the target; the source's
+            # bookkeeping is finished by the next reconciliation (_require).
+            pass

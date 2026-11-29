@@ -92,4 +92,49 @@ except UploadError as exc:
 print(degraded.repair_redundancy("build", ["v4"]))               # {'v2': 'v4'}
 ```
 
-运行：python3 -m unittest discover -s tests -v；python3 demo.py。
+## 两库整批迁移（handoff）
+
+接收端更换本地 SQLite 库时，用 `UploadHandoff(source, target)` 把一批上传从旧库迁到新库；两端是同一台机器上不同文件的 `MultipartStore`。同一批次始终使用固定的 `handoff_id`、`upload_ids` 与两端路径，任一步骤都可在重开两端后继续。迁移只接管普通（仅 `begin`/`put_part`）上传，每批 1–16 个互异 ID，每件至多 64 段、每段至多 1 MiB，每端所选上传已收字节与清单总字节各至多 32 MiB。准备时源上传须为开放态，目标同名件可以不存在，或为清单相同且不含复用分段的普通开放上传。无效参数报 `ValueError`，超范围、状态或类型不适用报 `UploadError("handoff_unsupported")`。
+
+- `prepare(handoff_id, upload_ids)` 绑定批次并保留目标已有确认。准备后源端仍能正常 `begin`/`put_part`/`complete`/`seal`（含普通重试），超出迁移大小窗口的新源分段按 `handoff_unsupported` 拒绝。目标上被选中的 ID 在激活前不接受 `begin`/`put_part`/`complete`/`seal`，报 `handoff_reserved`，`status` 只显示目标旧状态；登记复用分段、冗余封存或退役这些选中上传时，源端冻结前报 `handoff_unsupported`、冻结后报 `handoff_frozen`，目标预留期间报 `handoff_reserved`。未选中的上传不受影响。
+- `copy_step(handoff_id, max_bytes)` 复制一轮分段，`max_bytes` 为 1–32 MiB 的正整数。返回 `{"copied_bytes": int, "parts": [(upload_id, part_no), ...]}`，报告本轮实际复制到目标暂存的完整分段与载荷字节数。分段不可拆分，单轮总复制量不超过预算；装不下的分段留到后续轮次，预算装不下任何待复制分段时返回零。允许零字节分段，此时以 `parts` 是否为空区分空操作与新确认。目标已有的相同分段和本批先前复制确认的相同分段不再传输。目标同编号不同分段报 `handoff_conflict`；实际长度或摘要不符报 `handoff_integrity`，该轮不确认这批字节。分轮暂存不改变目标公开状态。
+- `freeze(handoff_id)` 冻结源端这一批的最终已确认分段与完成状态；目标原有分段与最终源确认冲突时报 `handoff_conflict`，源保持可写。`cancel(handoff_id)` 在冻结前解除目标预留并丢弃暂存，两端原有确认不变。冻结成功后不可取消，源端所选 ID 的推进类调用（含旧请求重放）均报 `handoff_frozen`；`status` 仍可读，冻结时已完成的制品仍可在源端 `export_file`。冻结后仍可用 `copy_step` 补齐确认。
+- `activate(handoff_id)` 仅在源已冻结且源确认全部在目标后接管，否则报 `handoff_not_frozen` 或 `handoff_pending`。目标逐件合并两端确认：保留目标原有非冲突分段，再连同源已确认分段交给原有续传行为。源冻结时仍开放的上传接管后仍为开放（即使并集齐全也等待显式 `complete`）；源冻结时完成的上传用目标实际拥有的分段按编号独立复验整份清单，失败报 `handoff_integrity`，不会仅凭源的完成状态发布。任一件缺段/冲突/复验失败时整批保持激活前公开状态、目标预留仍在，可重开继续。成功后整批同时从目标原有入口可见，之后的 `put_part`、`complete`、`export_file` 不再读取源库。
+
+同一 `handoff_id` 的相同准备、同阶段重复冻结、已成功的重复激活或重复取消均幂等；已取消批次不能恢复；已激活后 `copy_step` 返回零和空列表。未知批次报 `handoff_unknown`；批次 ID 对应不同两端/上传集合、所选 ID 与另一未结束批次冲突、或阶段禁止该操作时报 `handoff_conflict`。源在激活后保持冻结，其物理清理由运维另行处理。`demo.py` 之外的最小例子：
+
+```python
+import hashlib
+from multipart import MultipartStore, UploadHandoff, UploadError
+
+sha = lambda data: hashlib.sha256(data).hexdigest()
+source = MultipartStore("old.sqlite")
+target = MultipartStore("new.sqlite")
+for store in (source, target):            # 同一清单，目标可已有部分确认
+    store.begin("compiler", 4, 14, sha(b"ABrightcccEND!"))
+source.put_part("compiler", 1, b"AB", sha(b"AB"))
+source.put_part("compiler", 3, b"ccc", sha(b"ccc"))
+target.put_part("compiler", 1, b"AB", sha(b"AB"))
+
+handoff = UploadHandoff(source, target)
+handoff.prepare("batch-1", ["compiler"])   # 绑批，目标上该 ID 进入预留
+handoff.copy_step("batch-1", 3)            # 只搬目标尚缺的分段，预算 3 字节
+source.put_part("compiler", 2, b"right", sha(b"right"))
+source.put_part("compiler", 4, b"END!", sha(b"END!"))
+source.seal("compiler")                    # 源端走旧封存路径
+
+handoff.freeze("batch-1")                  # 源开始拒绝推进类写入
+try:
+    target.put_part("compiler", 1, b"AB", sha(b"AB"))
+except UploadError as exc:
+    assert str(exc) == "handoff_reserved"  # 目标仍预留，activate 前不可交付
+
+# ... 进程可在此重开两端 ...
+handoff.copy_step("batch-1", 32 * 1024 * 1024)   # 补齐冻结时确认的最后分段
+handoff.activate("batch-1")                      # 整批一次性从目标入口接管
+assert target.status("compiler")["state"] == "complete"
+```
+
+冻结前发现目标同编号不同分段时，`freeze` 报 `handoff_conflict` 而源保持可写；修正冲突（例如换批次或先清理目标错误分段）后重试 `freeze` 即可，或调用 `cancel` 解除预留、丢弃暂存，两端原有确认保持不变。
+
+运行：python3 -m unittest discover -s tests -v；python3 demo.py；python3 tests/acceptance_handoff.py。
